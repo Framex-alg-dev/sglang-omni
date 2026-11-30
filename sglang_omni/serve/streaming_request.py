@@ -19,6 +19,9 @@ from starlette.websockets import WebSocketDisconnect
 T = TypeVar("T")
 
 
+ACTION_RECALL_DECISION_MODE = "decision"
+
+
 @dataclass(frozen=True)
 class StreamedMedia:
     media_id: str
@@ -229,6 +232,7 @@ async def serve_streamed_requests(
     max_item_bytes: int,
     max_total_bytes: int,
     allowed_audio_roles: frozenset[str],
+    media_limits: Callable[[dict[str, Any]], tuple[int, int]] | None = None,
     on_response_sent: Callable[
         [StreamedRequest, dict[str, Any], float], None
     ] | None = None,
@@ -296,9 +300,13 @@ async def serve_streamed_requests(
                     raise ValueError("request_id has no pending request.start")
                 if kind == "input.media":
                     assert raw is not None
+                    item_limit, byte_limit = (
+                        media_limits(upload.payload) if media_limits is not None
+                        else (max_media_items, max_item_bytes)
+                    )
                     size = _check_media_size(
                         message, len(upload.media), upload.total_bytes,
-                        max_media_items, max_item_bytes, max_total_bytes,
+                        item_limit, byte_limit, max_total_bytes,
                     )
                     item = _parse_stream_media(message, raw, size, allowed_audio_roles)
                     if item.media_id in upload.media:

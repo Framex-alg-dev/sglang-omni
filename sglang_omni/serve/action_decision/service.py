@@ -21,6 +21,7 @@ from sglang_omni.client.types import GenerateRequest, Message, SamplingParams
 from sglang_omni.serve.http_request_logs import install_framex_http_logging
 from sglang_omni.serve.model_io import get_model_io_recorder
 from sglang_omni.serve.streaming_request import (
+    ACTION_RECALL_DECISION_MODE,
     StreamedMedia,
     StreamedRequest,
     media_data_uri,
@@ -1211,10 +1212,8 @@ def create_action_decision_app(
             payload, default_session_id=decision_request.session_id
         )
         if not valid_correlation_id(action_batch_id):
-            action_batch_id = payload.get("log_context", {}).get("action_batch_id")
-        # Malformed optional telemetry must never reject an inference request.
-        if not valid_correlation_id(action_batch_id):
-            action_batch_id = None
+            # Malformed optional telemetry must never reject an inference request.
+            action_batch_id = _action_batch_from_context(payload)
         decision_request = replace(
             decision_request,
             trace_request_id=trace_request_id,
@@ -1257,9 +1256,17 @@ def create_action_decision_app(
             payload = dict(streamed.payload)
             payload.setdefault("request_id", streamed.request_id)
             _adopt_stream_log_request_id(payload, streamed.request_id, preserve_trace_id=True)
-            decision_request, public_id = parse_recall(
-                payload, streamed.media, transport="websocket"
-            )
+            native = payload.get("mode") == ACTION_RECALL_DECISION_MODE
+            if native:
+                decision_request = _parse_request(payload, media=streamed.media, config=config)
+                public_id = decision_request.request_id
+                _emit_action_agent_request(
+                    decision_request, operation="action_recall", transport="websocket"
+                )
+            else:
+                decision_request, public_id = parse_recall(
+                    payload, streamed.media, transport="websocket"
+                )
             try:
                 decision = await _decide_with_service_log(
                     engine, decision_request, operation="action_recall"
@@ -1270,6 +1277,8 @@ def create_action_decision_app(
                     raise
                 raise ValueError("recall request was cancelled") from None
             sent_requests[streamed.request_id] = decision_request
+            if native:
+                return _with_prompt_receipt(decision.to_dict(), decision_request)
             return _recall_response(public_id, decision, decision_request)
 
         def response_sent(
@@ -1290,7 +1299,10 @@ def create_action_decision_app(
         await serve_streamed_requests(
             websocket, recall, expected_authorization=f"Bearer {config.token}",
             max_requests=4, max_media_items=3, max_item_bytes=MAX_RECALL_AUDIO_BYTES,
-            max_total_bytes=config.max_body_bytes, allowed_audio_roles=ACTION_AUDIO_ROLES,
+            max_total_bytes=config.max_body_bytes,
+            allowed_audio_roles=ACTION_AUDIO_ROLES | {"assistant_spoken"},
+            media_limits=lambda payload: (64, 32 * 1024 * 1024)
+            if payload.get("mode") == ACTION_RECALL_DECISION_MODE else (3, MAX_RECALL_AUDIO_BYTES),
             on_response_sent=response_sent,
         )
 
@@ -1430,9 +1442,15 @@ def _parse_request(
         root_session_id=root_session_id,
         agent_session_id=agent_session_id,
         trace_turn_id=trace_turn_id,
+        trace_action_batch_id=_action_batch_from_context(raw),
     )
     _emit_prompt_binding_drift(request, config)
     return request
+
+
+def _action_batch_from_context(raw: dict[str, Any]) -> str | None:
+    value = raw.get("log_context", {}).get("action_batch_id")
+    return value if valid_correlation_id(value) else None
 
 
 def _parse_log_context(

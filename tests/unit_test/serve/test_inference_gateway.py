@@ -5,6 +5,8 @@ import hashlib
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from fastapi.testclient import TestClient
 from sglang_omni.utils.framex_service_logs import current_service_log_context
 
@@ -402,7 +404,8 @@ def test_session_registers_media_once_and_routes_multiple_stages(monkeypatch) ->
         assert media_header["evidence_role"] == "user_camera"
 
 
-def test_action_stage_injects_its_channel(monkeypatch) -> None:
+@pytest.mark.parametrize("upstream_path", ["/v1/action-recall", "/v1/action-decision/realtime"])
+def test_action_stage_injects_its_channel(monkeypatch, upstream_path) -> None:
     upstreams = []
 
     def connect(*_args, **_kwargs):
@@ -411,7 +414,9 @@ def test_action_stage_injects_its_channel(monkeypatch) -> None:
         return upstream
 
     monkeypatch.setattr(gateway_module.websockets, "connect", connect)
-    client = TestClient(create_inference_gateway_app(_config()))
+    config = _config()
+    config.stages["body"] = UpstreamStage(f"ws://body{upstream_path}")
+    client = TestClient(create_inference_gateway_app(config))
     with client.websocket_connect("/v1/inference-session") as socket:
         socket.send_json(
             {"type": "session.open", "contract_version": 4, "session_id": "s1"}
@@ -434,6 +439,7 @@ def test_action_stage_injects_its_channel(monkeypatch) -> None:
     request_start = json.loads(upstreams[0].sent[0])
     payload = request_start["payload"]
     assert payload["channel"] == "body"
+    assert payload.get("mode") == ("decision" if upstream_path.endswith("/action-recall") else None)
     _adopt_stream_log_request_id(payload, request_start["request_id"], preserve_trace_id=True)
     assert payload["log_context"]["request_id"] == upstreams[0].trace_context.request_id == "trace-body-1"
 

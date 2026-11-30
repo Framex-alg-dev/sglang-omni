@@ -115,6 +115,12 @@ class _FakeClient:
         return True
 
 
+class _ConstrainedFakeClient(_FakeClient):
+    async def completion(self, request, *, request_id, audio_format="wav"):
+        self.code = request.sampling.regex[3:-1].split("|", 1)[0]
+        return await super().completion(request, request_id=request_id, audio_format=audio_format)
+
+
 class _WarmupFakeClient(_FakeClient):
     async def completion(self, request, *, request_id, audio_format="wav"):
         self.requests.append((request_id, request))
@@ -842,6 +848,38 @@ def test_action_recall_accepts_legacy_and_named_inputs_over_both_transports(
     assert seen[2].trace_action_batch_id == "action_batch_socket"
 
 
+def test_action_recall_decision_mode_uploads_camera_then_reuses_connection() -> None:
+    model = _ConstrainedFakeClient()
+    with TestClient(create_action_decision_app(model, config=_config())) as client:
+        with client.websocket_connect("/v1/action-recall", headers={"Authorization": "Bearer secret"}) as ws:
+            requests = (
+                ("camera", {"mode": "decision", "session_id": "s1", "turn_id": "t1",
+                            "decision_point_id": "d1", "channel": "body", "text": "hello"}),
+                ("plain", {"mode": "user_reaction", "channel": "body", "character_prompt": "hello",
+                           "user_input": {"text": "hello"}}),
+            )
+            for request_id, payload in requests:
+                ws.send_json({"type": "request.start", "contract_version": 2, "request_id": request_id,
+                              "payload": {**payload, "prompt_snapshot": _raw_action_snapshot()}})
+                assert ws.receive_json()["type"] == "request.ready"
+                if request_id == "camera":
+                    jpeg = b"\xff\xd8\xff\xd9"
+                    ws.send_json({"type": "input.media", "request_id": request_id, "media_id": "image-0",
+                                  "kind": "image", "evidence_role": "user_camera", "encoding": "image/jpeg",
+                                  "start_ms": 0, "end_ms": 1, "payload_bytes": len(jpeg),
+                                  "checksum": "sha256:" + hashlib.sha256(jpeg).hexdigest()})
+                    ws.send_bytes(jpeg)
+                    assert ws.receive_json()["type"] == "input.media.ack"
+                ws.send_json({"type": "request.commit", "request_id": request_id})
+                response = ws.receive_json()
+                assert response["type"] == "response.completed", response
+                assert response["response"]["request_id"] == request_id
+                assert response["response"]["prompt_release_id"] == "action-test"
+    assert len(model.requests) == 2
+    assert "image" in [part["type"] for part in model.requests[0][1].messages[-1].content]
+    assert "image" not in [part["type"] for part in model.requests[1][1].messages[-1].content]
+
+
 def test_action_batch_metadata_does_not_change_inference_or_idempotency(monkeypatch) -> None:
     from sglang_omni.serve.action_decision import service
 
@@ -850,12 +888,7 @@ def test_action_batch_metadata_does_not_change_inference_or_idempotency(monkeypa
     monkeypatch.setattr(service, "emit_service_event", lambda _, event, **fields: lifecycle.append((event, fields)))
     monkeypatch.setattr(service, "get_model_io_recorder", lambda _: SimpleNamespace(
         record=lambda **fields: archives.append(fields["context"])))
-    class ConstrainedModel(_FakeClient):
-        async def completion(self, request, *, request_id, audio_format="wav"):
-            self.code = request.sampling.regex[3:-1].split("|", 1)[0]
-            return await super().completion(request, request_id=request_id, audio_format=audio_format)
-
-    model = ConstrainedModel()
+    model = _ConstrainedFakeClient()
     app = create_action_decision_app(model, config=_config())
     headers = {"Authorization": "Bearer secret"}
     payload = {
