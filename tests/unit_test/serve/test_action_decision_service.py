@@ -880,6 +880,32 @@ def test_action_recall_decision_mode_uploads_camera_then_reuses_connection() -> 
     assert "image" not in [part["type"] for part in model.requests[1][1].messages[-1].content]
 
 
+@pytest.mark.parametrize("text", ["请自然坐下。", "转身后挥手：动作放慢一点。"])
+def test_explicit_recall_uses_the_complete_action_text(text) -> None:
+    model = _ConstrainedFakeClient()
+    app = create_action_decision_app(model, config=_config())
+    with TestClient(app).websocket_connect(
+        "/v1/action-recall", headers={"Authorization": "Bearer secret"}
+    ) as ws:
+        ws.send_json({
+            "type": "request.start", "contract_version": 2, "request_id": "explicit-text",
+            "payload": {
+                "mode": "action_request", "channel": "body", "character_prompt": "你好",
+                "user_input": {"text": text}, "prompt_snapshot": _raw_action_snapshot(),
+            },
+        })
+        assert ws.receive_json()["type"] == "request.ready"
+        ws.send_json({"type": "request.commit", "request_id": "explicit-text"})
+        response = ws.receive_json()
+        assert response["type"] == "response.completed", response
+    _, request = model.requests[0]
+    content = request.messages[-1].content
+    user_prompt = content if isinstance(content, str) else "".join(
+        part["text"] for part in content if part["type"] == "text"
+    )
+    assert "\n".join(("[USER_REQUESTED_ACTION]", json.dumps(text, ensure_ascii=False))) in user_prompt
+
+
 def test_action_batch_metadata_does_not_change_inference_or_idempotency(monkeypatch) -> None:
     from sglang_omni.serve.action_decision import service
 

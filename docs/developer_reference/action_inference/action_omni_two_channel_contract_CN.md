@@ -23,6 +23,9 @@ WebSocket 使用通用的 `request.start` / `input.media` / `request.commit`
 并按 `request_id` 返回结果。决策请求的 `request.start.payload` 如下，生产请求还须
 携带 Agent 当前绑定的 `prompt_snapshot`。
 
+显式动作使用 `mode=action_request`，将用户的原始动作描述放在 `user_input.text`。
+服务将整段文本作为本次动作目标。
+
 ```json
 {
   "mode": "decision",
