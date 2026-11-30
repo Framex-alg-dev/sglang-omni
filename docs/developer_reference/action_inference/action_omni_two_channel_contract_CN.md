@@ -10,11 +10,10 @@ Omni 权重，但每个决策点发起两次互相独立的请求：
 - `channel=expression`：8 个基础表情 + `IF0`（保持）+ `000`（不支持）。
 
 CPU Gateway 的五个阶段为 `classifier`、`brain`、`reply`、`body`、
-`expression`。`body` 和 `expression` 默认转发到 `/v1/action-recall`。
-Gateway 会写入并校验对应的 `channel`，并为该入口写入 `mode=decision`。
+`expression`。`body` 和 `expression` 转发到 `/v1/action-recall`。
+Gateway 会写入并校验对应的 `channel`，并写入 `mode=decision`。
 配置了 `SGLANG_OMNI_GATEWAY_BODY_URL` 或 `SGLANG_OMNI_GATEWAY_EXPRESSION_URL`
-的实例在升级 Action 服务后可将对应 URL 切到 `/v1/action-recall`。
-原 `/v1/action-decision/realtime` 继续接受现有客户端请求。
+的实例需将对应 URL 更新到 `/v1/action-recall`。
 
 ## 请求
 

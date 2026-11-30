@@ -12,7 +12,6 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlsplit
 
 import websockets
 from fastapi import FastAPI, WebSocket
@@ -1530,7 +1529,7 @@ class _Session:
         if stage == "brain":
             # Keep lineage bound in Gateway for the legacy Brain wire protocol.
             payload = {key: value for key, value in payload.items() if key != "log_context"}
-        elif stage in {"body", "expression"} and urlsplit(upstream.url).path == "/v1/action-recall":
+        elif stage in {"body", "expression"}:
             payload = {**payload, "mode": ACTION_RECALL_DECISION_MODE}
         async with websockets.connect(
             upstream.url,

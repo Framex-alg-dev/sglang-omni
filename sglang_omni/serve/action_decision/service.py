@@ -15,7 +15,6 @@ from typing import Any, Protocol
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import JSONResponse
-from starlette.websockets import WebSocketDisconnect
 
 from sglang_omni.client.types import GenerateRequest, Message, SamplingParams
 from sglang_omni.serve.http_request_logs import install_framex_http_logging
@@ -25,8 +24,6 @@ from sglang_omni.serve.streaming_request import (
     StreamedMedia,
     StreamedRequest,
     media_data_uri,
-    receive_streamed_request,
-    run_until_websocket_disconnect,
     serve_streamed_requests,
 )
 from sglang_omni.utils.structured_logs import emit_structured_log
@@ -36,7 +33,6 @@ from sglang_omni.utils.framex_service_logs import (
     bind_service_log_context,
     correlation_id_or_digest,
     emit_service_event,
-    new_request_id,
     valid_correlation_id,
 )
 
@@ -1012,148 +1008,6 @@ def create_action_decision_app(
             total_ms=(time.perf_counter() - request_started) * 1000.0,
         )
         return JSONResponse(response)
-
-    @app.websocket("/v1/action-decision/realtime")
-    async def decide_realtime(websocket: WebSocket) -> None:
-        request_started = time.perf_counter()
-        request_id = new_request_id()
-        trace_request_id = request_id
-        root_session_id: str | None = None
-        turn_id: str | None = None
-        operation_id: str | None = None
-        connected = False
-        close_reason = "completed"
-        try:
-            streamed = await receive_streamed_request(
-                websocket,
-                expected_authorization=f"Bearer {config.token}",
-                max_total_bytes=config.max_body_bytes,
-                allowed_audio_roles=ACTION_AUDIO_ROLES | {"assistant_spoken"},
-            )
-            if streamed is None:
-                return
-            request_id = streamed.request_id
-            payload = dict(streamed.payload)
-            # The outer ID is the end-to-end log correlation ID. The payload
-            # ID remains the inference/idempotency key and may differ.
-            payload.setdefault("request_id", request_id)
-            _adopt_stream_log_request_id(payload, request_id, preserve_trace_id=True)
-            decision_request = _parse_request(payload, media=streamed.media, config=config)
-            _emit_action_agent_request(
-                decision_request,
-                operation="action_decision",
-                transport="websocket",
-            )
-            trace_request_id = decision_request.trace_request_id or request_id
-            root_session_id = decision_request.root_session_id or correlation_id_or_digest(
-                decision_request.session_id, prefix="legacy_root"
-            )
-            turn_id = correlation_id_or_digest(
-                decision_request.turn_id, prefix="legacy_turn"
-            )
-            operation_id = correlation_id_or_digest(
-                decision_request.request_id, prefix="legacy_operation"
-            )
-            emit_service_event(
-                "omni-action-worker",
-                "ws.connected",
-                logger_name=__name__,
-                request_id=trace_request_id,
-                root_session_id=root_session_id,
-                turn_id=turn_id,
-                connection_type="action_decision_realtime",
-                operation_id=operation_id,
-                agent_session_id=decision_request.agent_session_id,
-            )
-            connected = True
-            decision = await run_until_websocket_disconnect(
-                websocket,
-                _decide_with_service_log(
-                    engine, decision_request, operation="action_decision"
-                ),
-                abort=lambda: engine.cancel(decision_request.request_id),
-            )
-            response = _with_prompt_receipt(decision.to_dict(), decision_request)
-            await websocket.send_json(
-                {
-                    "type": "response.completed",
-                    "request_id": request_id,
-                    "response": response,
-                }
-            )
-            _emit_action_agent_response(
-                decision_request,
-                response,
-                operation="action_decision",
-                transport="websocket",
-                total_ms=(time.perf_counter() - request_started) * 1000.0,
-            )
-        except WebSocketDisconnect:
-            close_reason = "peer_disconnected"
-            return
-        except (TypeError, ValueError) as exc:
-            close_reason = "invalid_request"
-            emit_service_event(
-                "omni-action-worker",
-                "ws.request.failed",
-                level=logging.WARNING,
-                logger_name=__name__,
-                request_id=request_id,
-                operation="action_decision",
-                status=400,
-                error_type=type(exc).__name__,
-            )
-            await websocket.send_json(
-                {
-                    "type": "error",
-                    "request_id": request_id,
-                    "code": "invalid_request",
-                    "detail": str(exc),
-                }
-            )
-            await websocket.close(code=4400)
-        except Exception as exc:
-            close_reason = "internal_error"
-            emit_service_event(
-                "omni-action-worker",
-                "ws.request.failed",
-                level=logging.ERROR,
-                logger_name=__name__,
-                request_id=request_id,
-                operation="action_decision",
-                status=500,
-                error_type=type(exc).__name__,
-            )
-            emit_structured_log(
-                "error",
-                "action_decision_failed",
-                component="action_decision",
-                request_id=request_id,
-                error_type=type(exc).__name__,
-                detail=str(exc),
-            )
-            await websocket.send_json(
-                {
-                    "type": "error",
-                    "request_id": request_id,
-                    "code": "model_error",
-                    "detail": str(exc),
-                }
-            )
-            await websocket.close(code=1011)
-        finally:
-            if connected:
-                emit_service_event(
-                    "omni-action-worker",
-                    "ws.closed",
-                    logger_name=__name__,
-                    request_id=trace_request_id,
-                    root_session_id=root_session_id,
-                    turn_id=turn_id,
-                    connection_type="action_decision_realtime",
-                    operation_id=operation_id,
-                    reason=close_reason,
-                )
 
     @app.post("/v1/action-recall")
     async def recall_audio(request: Request) -> JSONResponse:

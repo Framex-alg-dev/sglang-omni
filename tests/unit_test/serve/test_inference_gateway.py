@@ -404,18 +404,20 @@ def test_session_registers_media_once_and_routes_multiple_stages(monkeypatch) ->
         assert media_header["evidence_role"] == "user_camera"
 
 
-@pytest.mark.parametrize("upstream_path", ["/v1/action-recall", "/v1/action-decision/realtime"])
-def test_action_stage_injects_its_channel(monkeypatch, upstream_path) -> None:
+@pytest.mark.parametrize("channel", ["body", "expression"])
+def test_action_stage_injects_its_channel_and_decision_mode(monkeypatch, channel) -> None:
     upstreams = []
+    route = f"ws://{channel}/v1/action-recall"
 
-    def connect(*_args, **_kwargs):
+    def connect(url, **_kwargs):
+        assert url == route
         upstream = _Upstream()
         upstreams.append(upstream)
         return upstream
 
     monkeypatch.setattr(gateway_module.websockets, "connect", connect)
     config = _config()
-    config.stages["body"] = UpstreamStage(f"ws://body{upstream_path}")
+    config.stages[channel] = UpstreamStage(route)
     client = TestClient(create_inference_gateway_app(config))
     with client.websocket_connect("/v1/inference-session") as socket:
         socket.send_json(
@@ -425,9 +427,9 @@ def test_action_stage_injects_its_channel(monkeypatch, upstream_path) -> None:
         socket.send_json(
             {
                 "type": "stage.request",
-                "request_id": "body-1",
-                "stage": "body",
-                "payload": {"turn_id": "t1", "log_context": {"request_id": "trace-body-1"}},
+                "request_id": "action-1",
+                "stage": channel,
+                "payload": {"turn_id": "t1", "log_context": {"request_id": "trace-action-1"}},
                 "media_refs": [],
             }
         )
@@ -438,10 +440,10 @@ def test_action_stage_injects_its_channel(monkeypatch, upstream_path) -> None:
 
     request_start = json.loads(upstreams[0].sent[0])
     payload = request_start["payload"]
-    assert payload["channel"] == "body"
-    assert payload.get("mode") == ("decision" if upstream_path.endswith("/action-recall") else None)
+    assert payload["channel"] == channel
+    assert payload["mode"] == "decision"
     _adopt_stream_log_request_id(payload, request_start["request_id"], preserve_trace_id=True)
-    assert payload["log_context"]["request_id"] == upstreams[0].trace_context.request_id == "trace-body-1"
+    assert payload["log_context"]["request_id"] == upstreams[0].trace_context.request_id == "trace-action-1"
 
 
 def test_reply_stage_overwrites_cache_owner_with_gateway_session(monkeypatch) -> None:

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from sglang_omni.client.types import UsageInfo
 from sglang_omni.serve.action_decision.catalog import ActionCatalogRegistry
@@ -637,19 +638,22 @@ def test_health_rejects_traffic_until_enabled_startup_warmup_is_ready() -> None:
         assert response.json()["ok"] is True
 
 
-def test_websocket_service_accepts_text_request() -> None:
+def test_recall_websocket_replaces_the_old_decision_endpoint() -> None:
     client = _FakeClient()
     app = create_action_decision_app(client, config=_config())
-    with TestClient(app).websocket_connect(
-        "/v1/action-decision/realtime",
-        headers={"Authorization": "Bearer secret"},
-    ) as socket:
+    http = TestClient(app)
+    headers = {"Authorization": "Bearer secret"}
+    with pytest.raises(WebSocketDisconnect):
+        with http.websocket_connect("/v1/action-decision/realtime", headers=headers):
+            pytest.fail("the old WebSocket accepted a connection")
+    with http.websocket_connect("/v1/action-recall", headers=headers) as socket:
         socket.send_json(
             {
                 "type": "request.start",
                 "contract_version": 2,
                 "request_id": "req_0123456789abcdfg",
                 "payload": {
+                    "mode": "decision",
                     "request_id": "business-r1",
                     "session_id": "s1",
                     "turn_id": "t1",
@@ -672,41 +676,6 @@ def test_websocket_service_accepts_text_request() -> None:
     assert response["request_id"] == "req_0123456789abcdfg"
     assert response["response"]["channel"] == "body"
     assert client.requests[0][0] == "business-r1"
-
-
-@pytest.mark.skip(reason="V10 action-recall no longer exposes legacy prefix-prefill")
-def test_websocket_service_accepts_role_pool_prefill() -> None:
-    client = _FakeClient()
-    app = create_action_decision_app(client, config=_config())
-    with TestClient(app).websocket_connect(
-        "/v1/action-decision/realtime",
-        headers={"Authorization": "Bearer secret"},
-    ) as socket:
-        socket.send_json(
-            {
-                "type": "request.start",
-                "contract_version": 2,
-                "request_id": "prefill-1",
-                "payload": {
-                    "operation": "prefill",
-                    "request_id": "prefill-1",
-                    "session_id": "s1",
-                    "channel": "body",
-                    "allowed_candidate_ids": ["138"],
-                    "runtime_context": {
-                        "prompt_profile": "e67_v116_step695_fp8",
-                        "action_candidate_prompt_mode": "role_pool_v1",
-                    },
-                },
-            }
-        )
-        assert socket.receive_json()["type"] == "request.ready"
-        socket.send_json({"type": "request.commit", "request_id": "prefill-1"})
-        response = socket.receive_json()
-    assert response["type"] == "response.completed"
-    assert response["response"]["cached"] is False
-    assert response["response"]["candidate_count"] == 3
-    assert len(client.prefill_requests) == 1
 
 
 def test_action_service_mounts_authenticated_performance_control() -> None:
