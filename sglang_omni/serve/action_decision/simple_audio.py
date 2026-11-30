@@ -67,11 +67,8 @@ def _normalize_named_request(raw: dict[str, Any]) -> tuple[dict[str, Any], str |
             raise ValueError("action_request uses user_input.text; omit requested_action")
         user = _input_content(raw.get("user_input"), "user_input")
         if "text" not in user:
-            raise ValueError("action_request requires user_input.text with name: definition")
-        parts = re.split(r"[:：]", user["text"], maxsplit=1)
-        if len(parts) != 2:
-            raise ValueError("action_request requires user_input.text with name: definition")
-        result["requested_action"] = parse_requested_action({"name": parts[0], "definition": parts[1]})
+            raise ValueError("action_request requires user_input.text")
+        result["requested_action"] = user["text"]
         # The supplied text is the explicit target, not a second conversation.
         result["text"] = ""
         return result, None, None

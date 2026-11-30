@@ -17,6 +17,7 @@ import websockets
 from fastapi import FastAPI, WebSocket
 from starlette.websockets import WebSocketDisconnect
 
+from sglang_omni.serve.streaming_request import ACTION_RECALL_DECISION_MODE
 from sglang_omni.serve.inference_gateway.speech_synthesis import (
     GatewaySpeechConfig,
     GatewaySpeechError,
@@ -1525,6 +1526,11 @@ class _Session:
             if upstream.authorization
             else None
         )
+        if stage == "brain":
+            # Keep lineage bound in Gateway for the legacy Brain wire protocol.
+            payload = {key: value for key, value in payload.items() if key != "log_context"}
+        elif stage in {"body", "expression"}:
+            payload = {**payload, "mode": ACTION_RECALL_DECISION_MODE}
         async with websockets.connect(
             upstream.url,
             additional_headers=headers,
@@ -1537,11 +1543,7 @@ class _Session:
                         "type": "request.start",
                         "contract_version": 2,
                         "request_id": request_id,
-                        # Temporary legacy Brain compatibility: keep lineage
-                        # bound in Gateway; omit it only from the upstream wire.
-                        "payload": ({key: value for key, value in payload.items()
-                                     if key != "log_context"}
-                                    if stage == "brain" else payload),
+                        "payload": payload,
                     },
                     ensure_ascii=False,
                     separators=(",", ":"),

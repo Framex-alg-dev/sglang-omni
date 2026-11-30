@@ -77,7 +77,7 @@ def main() -> None:
             "body": UpstreamStage(
                 os.environ.get(
                     "SGLANG_OMNI_GATEWAY_BODY_URL",
-                    "ws://127.0.0.1:18004/v1/action-decision/realtime",
+                    "ws://127.0.0.1:18004/v1/action-recall",
                 ),
                 _bearer(
                     "SGLANG_OMNI_ACTION_DECISION_TOKEN",
@@ -90,7 +90,7 @@ def main() -> None:
             "expression": UpstreamStage(
                 os.environ.get(
                     "SGLANG_OMNI_GATEWAY_EXPRESSION_URL",
-                    "ws://127.0.0.1:18004/v1/action-decision/realtime",
+                    "ws://127.0.0.1:18004/v1/action-recall",
                 ),
                 _bearer(
                     "SGLANG_OMNI_ACTION_DECISION_TOKEN",

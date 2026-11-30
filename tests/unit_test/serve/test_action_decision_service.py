@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from sglang_omni.client.types import UsageInfo
 from sglang_omni.serve.action_decision.catalog import ActionCatalogRegistry
@@ -113,6 +114,12 @@ class _FakeClient:
     async def prefill_completion_prefix(self, request, *, request_id):
         self.prefill_requests.append((request_id, request))
         return True
+
+
+class _ConstrainedFakeClient(_FakeClient):
+    async def completion(self, request, *, request_id, audio_format="wav"):
+        self.code = request.sampling.regex[3:-1].split("|", 1)[0]
+        return await super().completion(request, request_id=request_id, audio_format=audio_format)
 
 
 class _WarmupFakeClient(_FakeClient):
@@ -631,19 +638,22 @@ def test_health_rejects_traffic_until_enabled_startup_warmup_is_ready() -> None:
         assert response.json()["ok"] is True
 
 
-def test_websocket_service_accepts_text_request() -> None:
+def test_recall_websocket_replaces_the_old_decision_endpoint() -> None:
     client = _FakeClient()
     app = create_action_decision_app(client, config=_config())
-    with TestClient(app).websocket_connect(
-        "/v1/action-decision/realtime",
-        headers={"Authorization": "Bearer secret"},
-    ) as socket:
+    http = TestClient(app)
+    headers = {"Authorization": "Bearer secret"}
+    with pytest.raises(WebSocketDisconnect):
+        with http.websocket_connect("/v1/action-decision/realtime", headers=headers):
+            pytest.fail("the old WebSocket accepted a connection")
+    with http.websocket_connect("/v1/action-recall", headers=headers) as socket:
         socket.send_json(
             {
                 "type": "request.start",
                 "contract_version": 2,
                 "request_id": "req_0123456789abcdfg",
                 "payload": {
+                    "mode": "decision",
                     "request_id": "business-r1",
                     "session_id": "s1",
                     "turn_id": "t1",
@@ -666,41 +676,6 @@ def test_websocket_service_accepts_text_request() -> None:
     assert response["request_id"] == "req_0123456789abcdfg"
     assert response["response"]["channel"] == "body"
     assert client.requests[0][0] == "business-r1"
-
-
-@pytest.mark.skip(reason="V10 action-recall no longer exposes legacy prefix-prefill")
-def test_websocket_service_accepts_role_pool_prefill() -> None:
-    client = _FakeClient()
-    app = create_action_decision_app(client, config=_config())
-    with TestClient(app).websocket_connect(
-        "/v1/action-decision/realtime",
-        headers={"Authorization": "Bearer secret"},
-    ) as socket:
-        socket.send_json(
-            {
-                "type": "request.start",
-                "contract_version": 2,
-                "request_id": "prefill-1",
-                "payload": {
-                    "operation": "prefill",
-                    "request_id": "prefill-1",
-                    "session_id": "s1",
-                    "channel": "body",
-                    "allowed_candidate_ids": ["138"],
-                    "runtime_context": {
-                        "prompt_profile": "e67_v116_step695_fp8",
-                        "action_candidate_prompt_mode": "role_pool_v1",
-                    },
-                },
-            }
-        )
-        assert socket.receive_json()["type"] == "request.ready"
-        socket.send_json({"type": "request.commit", "request_id": "prefill-1"})
-        response = socket.receive_json()
-    assert response["type"] == "response.completed"
-    assert response["response"]["cached"] is False
-    assert response["response"]["candidate_count"] == 3
-    assert len(client.prefill_requests) == 1
 
 
 def test_action_service_mounts_authenticated_performance_control() -> None:
@@ -842,6 +817,64 @@ def test_action_recall_accepts_legacy_and_named_inputs_over_both_transports(
     assert seen[2].trace_action_batch_id == "action_batch_socket"
 
 
+def test_action_recall_decision_mode_uploads_camera_then_reuses_connection() -> None:
+    model = _ConstrainedFakeClient()
+    with TestClient(create_action_decision_app(model, config=_config())) as client:
+        with client.websocket_connect("/v1/action-recall", headers={"Authorization": "Bearer secret"}) as ws:
+            requests = (
+                ("camera", {"mode": "decision", "session_id": "s1", "turn_id": "t1",
+                            "decision_point_id": "d1", "channel": "body", "text": "hello"}),
+                ("plain", {"mode": "user_reaction", "channel": "body", "character_prompt": "hello",
+                           "user_input": {"text": "hello"}}),
+            )
+            for request_id, payload in requests:
+                ws.send_json({"type": "request.start", "contract_version": 2, "request_id": request_id,
+                              "payload": {**payload, "prompt_snapshot": _raw_action_snapshot()}})
+                assert ws.receive_json()["type"] == "request.ready"
+                if request_id == "camera":
+                    jpeg = b"\xff\xd8\xff\xd9"
+                    ws.send_json({"type": "input.media", "request_id": request_id, "media_id": "image-0",
+                                  "kind": "image", "evidence_role": "user_camera", "encoding": "image/jpeg",
+                                  "start_ms": 0, "end_ms": 1, "payload_bytes": len(jpeg),
+                                  "checksum": "sha256:" + hashlib.sha256(jpeg).hexdigest()})
+                    ws.send_bytes(jpeg)
+                    assert ws.receive_json()["type"] == "input.media.ack"
+                ws.send_json({"type": "request.commit", "request_id": request_id})
+                response = ws.receive_json()
+                assert response["type"] == "response.completed", response
+                assert response["response"]["request_id"] == request_id
+                assert response["response"]["prompt_release_id"] == "action-test"
+    assert len(model.requests) == 2
+    assert "image" in [part["type"] for part in model.requests[0][1].messages[-1].content]
+    assert "image" not in [part["type"] for part in model.requests[1][1].messages[-1].content]
+
+
+@pytest.mark.parametrize("text", ["请自然坐下。", "转身后挥手：动作放慢一点。"])
+def test_explicit_recall_uses_the_complete_action_text(text) -> None:
+    model = _ConstrainedFakeClient()
+    app = create_action_decision_app(model, config=_config())
+    with TestClient(app).websocket_connect(
+        "/v1/action-recall", headers={"Authorization": "Bearer secret"}
+    ) as ws:
+        ws.send_json({
+            "type": "request.start", "contract_version": 2, "request_id": "explicit-text",
+            "payload": {
+                "mode": "action_request", "channel": "body", "character_prompt": "你好",
+                "user_input": {"text": text}, "prompt_snapshot": _raw_action_snapshot(),
+            },
+        })
+        assert ws.receive_json()["type"] == "request.ready"
+        ws.send_json({"type": "request.commit", "request_id": "explicit-text"})
+        response = ws.receive_json()
+        assert response["type"] == "response.completed", response
+    _, request = model.requests[0]
+    content = request.messages[-1].content
+    user_prompt = content if isinstance(content, str) else "".join(
+        part["text"] for part in content if part["type"] == "text"
+    )
+    assert "\n".join(("[USER_REQUESTED_ACTION]", json.dumps(text, ensure_ascii=False))) in user_prompt
+
+
 def test_action_batch_metadata_does_not_change_inference_or_idempotency(monkeypatch) -> None:
     from sglang_omni.serve.action_decision import service
 
@@ -850,12 +883,7 @@ def test_action_batch_metadata_does_not_change_inference_or_idempotency(monkeypa
     monkeypatch.setattr(service, "emit_service_event", lambda _, event, **fields: lifecycle.append((event, fields)))
     monkeypatch.setattr(service, "get_model_io_recorder", lambda _: SimpleNamespace(
         record=lambda **fields: archives.append(fields["context"])))
-    class ConstrainedModel(_FakeClient):
-        async def completion(self, request, *, request_id, audio_format="wav"):
-            self.code = request.sampling.regex[3:-1].split("|", 1)[0]
-            return await super().completion(request, request_id=request_id, audio_format=audio_format)
-
-    model = ConstrainedModel()
+    model = _ConstrainedFakeClient()
     app = create_action_decision_app(model, config=_config())
     headers = {"Authorization": "Bearer secret"}
     payload = {
