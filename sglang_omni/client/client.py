@@ -1562,6 +1562,9 @@ class Client:
         success = await self._coordinator.abort(request_id)
         return AbortResult(success=success, level_applied=level)
 
+    async def abort_and_wait(self, request_id: str) -> None:
+        await self._coordinator.abort_and_wait(request_id)
+
     async def get_status(self, request_id: str) -> RequestState | None:
         info = self._coordinator.get_request_info(request_id)
         if info is None:

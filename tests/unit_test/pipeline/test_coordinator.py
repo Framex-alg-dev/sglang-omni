@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import gc
+from queue import Queue
 
 import pytest
 
 from sglang_omni.pipeline.coordinator import Coordinator
-from sglang_omni.proto import CompleteMessage, OmniRequest, StreamMessage
+from sglang_omni.pipeline.tp_control import TPLeaderFanout
+from sglang_omni.proto import (
+    AdminMessage, AdminOperation, AdminResult, AdminResultMessage,
+    CompleteMessage, OmniRequest, StreamMessage,
+)
 from tests.unit_test.fixtures.pipeline_fakes import RecordingCoordinatorControlPlane
 
 
@@ -769,3 +774,102 @@ def test_coordinator_stream_stage_failure_cancels_future() -> None:
         assert "req-1" not in coordinator._completion_futures
 
     asyncio.run(_run())
+
+
+def test_confirmed_abort_waits_for_all_stages_and_deduplicates_waiters() -> None:
+    async def run() -> None:
+        coordinator = Coordinator("inproc://complete", "inproc://abort", entry_stage="encode")
+        coordinator.register_stage("encode", "inproc://encode")
+        coordinator.register_stage("thinker", "inproc://thinker")
+        sent = asyncio.Queue()
+
+        class DelayedCleanup(RecordingCoordinatorControlPlane):
+            async def send_admin(self, stage, endpoint, message):
+                await sent.put((stage, message.operation))
+
+        coordinator.control_plane = DelayedCleanup()
+        coordinator._running = True
+        await coordinator._submit_request("camera", {"text": "test"})
+        model_result = coordinator._completion_futures["camera"]
+        cleanup = asyncio.create_task(coordinator.abort_and_wait("camera"))
+        duplicate = asyncio.create_task(coordinator.abort_and_wait("camera"))
+        async with asyncio.timeout(1):
+            for expected in ("encode", "thinker"):
+                stage, operation = await sent.get()
+                assert stage == expected
+                assert operation.payload == {"request_id": "camera"}
+                assert not cleanup.done() and not model_result.done()
+                coordinator._handle_admin_result(AdminResult(
+                    op_id=operation.op_id, stage=stage, action=operation.action, success=True,
+                    data={"request_cleanup_confirmed": True},
+                ))
+            await asyncio.gather(cleanup, duplicate)
+        assert sent.empty()
+        assert "camera" not in coordinator._requests
+        with pytest.raises(asyncio.CancelledError):
+            await model_result
+
+    asyncio.run(run())
+
+
+def test_slow_cleanup_does_not_block_cancelling_an_unrelated_request() -> None:
+    async def run() -> None:
+        coordinator = Coordinator("inproc://complete", "inproc://abort", entry_stage="thinker")
+        coordinator.register_stage("thinker", "inproc://thinker")
+        coordinator._running = True
+        sent = asyncio.Queue()
+
+        class DelayedCleanup(RecordingCoordinatorControlPlane):
+            async def send_admin(self, stage, endpoint, message):
+                await sent.put(message.operation)
+
+        coordinator.control_plane = DelayedCleanup()
+
+        def settle(operation):
+            coordinator._handle_admin_result(AdminResult(
+                op_id=operation.op_id, stage="thinker", action=operation.action, success=True,
+                data={"request_cleanup_confirmed": True},
+            ))
+
+        async with asyncio.timeout(1):
+            body = asyncio.create_task(coordinator.abort_and_wait("body"))
+            body_op = await sent.get()
+            expression = asyncio.create_task(coordinator.abort_and_wait("expression"))
+            expression_op = await sent.get()
+            assert [op.payload["request_id"] for op in (body_op, expression_op)] == ["body", "expression"]
+            settle(expression_op)
+            await expression
+            assert not body.done()
+            settle(body_op)
+            await body
+
+    asyncio.run(run())
+
+
+def test_tp_admin_results_are_demultiplexed_by_operation_and_rank() -> None:
+    async def run() -> None:
+        work_queues = [Queue(), Queue()]
+        result_queues = [Queue(), Queue()]
+        fanout = TPLeaderFanout(
+            "thinker", follower_work_queues=work_queues, follower_abort_queues=[],
+            follower_admin_result_queues=result_queues,
+        )
+        try:
+            for op_id in ("expired", "body", "expression"):
+                await fanout.fanout_control(AdminMessage(AdminOperation(op_id, "test")))
+            with pytest.raises(TimeoutError):
+                await fanout.collect_admin_results("expired", timeout_s=0)
+            body = asyncio.create_task(fanout.collect_admin_results("body", timeout_s=1))
+            expression = asyncio.create_task(fanout.collect_admin_results("expression", timeout_s=1))
+            for rank, q in enumerate(result_queues):
+                for op_id in ("expired", "expression"):
+                    q.put(AdminResultMessage(AdminResult(op_id, "thinker", "test", True, rank=rank + 1)))
+            assert [msg.result.rank for msg in await expression] == [1, 2]
+            assert not body.done()
+            for rank, q in enumerate(result_queues):
+                q.put(AdminResultMessage(AdminResult("body", "thinker", "test", True, rank=rank + 1)))
+            assert [msg.result.op_id for msg in await body] == ["body", "body"]
+        finally:
+            fanout.close()
+
+    asyncio.run(run())

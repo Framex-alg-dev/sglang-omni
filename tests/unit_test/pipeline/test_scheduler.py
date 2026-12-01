@@ -728,6 +728,7 @@ def test_omni_scheduler_cross_thread_abort_runs_on_scheduler_thread() -> None:
     scheduler._running = True
     scheduler._scheduler_thread_id = threading.get_ident()
     scheduler._abort_queue = Queue()
+    scheduler._abort_settlements = {}
     calls: list[tuple[str, bool, bool, int]] = []
     scheduler._abort_on_scheduler_thread = (
         lambda request_id, *, defer_running_cleanup, _internal: calls.append(
@@ -2538,3 +2539,33 @@ def test_omni_scheduler_running_abort_does_not_leak_prefill_dedup_state(
     assert ends == [("req-1", "aborted")]
     assert scheduler._prefill_start_done == set()
     assert scheduler._prefill_start_done == set()
+
+
+def test_confirmed_abort_waits_for_action_candidate_kv_release() -> None:
+    scheduler = object.__new__(OmniScheduler)
+    scheduler._abort_queue = Queue()
+    scheduler._abort_settlements = {}
+    scheduler._async_pending = None
+    scheduler.chunked_req = None
+    child = SimpleNamespace(
+        rid="candidate",
+        _omni_data=SimpleNamespace(action_scoring_parent=SimpleNamespace(req=SimpleNamespace(rid="visual"))),
+        req_pool_idx=17,
+        mamba_pool_idx=None,
+    )
+    scheduler.running_batch = SimpleNamespace(reqs=[child])
+    scheduler.cur_batch = scheduler.last_batch = None
+    scheduler._abort_on_scheduler_thread = lambda *_args, **_kwargs: None
+
+    receipt = scheduler.abort_and_wait("visual")
+    assert scheduler._process_abort_requests() == 1
+    assert not receipt.done()
+
+    child._omni_data = None
+    scheduler._process_abort_requests()
+    assert not receipt.done()
+
+    child.req_pool_idx = None
+    scheduler._process_abort_requests()
+    assert receipt.done()
+    assert receipt.result() is None

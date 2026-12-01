@@ -531,6 +531,7 @@ class OmniScheduler:
         self._admin_lock = threading.Lock()
         self._admin_queue = _queue_mod.Queue()
         self._abort_queue = _queue_mod.Queue()
+        self._abort_settlements: dict[str, tuple[set[str], Future[None]]] = {}
         self._scheduler_thread_id: int | None = None
         self._last_pause_mode: str | None = None
 
@@ -2815,7 +2816,13 @@ class OmniScheduler:
         _internal: bool = False,
     ) -> None:
         """Queue an abort for the thread that owns scheduler and KV state."""
-        self._abort_queue.put((request_id, defer_running_cleanup, _internal))
+        self._abort_queue.put((request_id, defer_running_cleanup, _internal, None))
+
+    def abort_and_wait(self, request_id: str) -> Future[None]:
+        """Resolve on the owning scheduler thread after request resources retire."""
+        future: Future[None] = Future()
+        self._abort_queue.put((request_id, True, False, future))
+        return future
 
     def _should_enqueue_abort(self) -> bool:
         scheduler_thread_id = getattr(self, "_scheduler_thread_id", None)
@@ -2829,18 +2836,50 @@ class OmniScheduler:
         processed = 0
         while True:
             try:
-                request_id, defer_running_cleanup, internal = (
+                request_id, defer_running_cleanup, internal, future = (
                     self._abort_queue.get_nowait()
                 )
             except _queue_mod.Empty:
                 break
+            if future is not None:
+                self._abort_settlements[request_id] = (self._related_running_ids(request_id), future)
             self._abort_on_scheduler_thread(
                 request_id,
                 defer_running_cleanup=defer_running_cleanup,
                 _internal=internal,
             )
             processed += 1
+        if self._abort_settlements:
+            self._finish_abort_settlements()
         return processed
+
+    def _abort_batch_requests(self):
+        for batch in (self.running_batch, self.cur_batch, self.last_batch, self._async_pending_batch()):
+            if batch is not None:
+                yield from batch.reqs
+        if self.chunked_req is not None:
+            yield self.chunked_req
+
+    def _related_running_ids(self, request_id: str) -> set[str]:
+        related = {request_id}
+        for req in self._abort_batch_requests():
+            parent = getattr(getattr(req, "_omni_data", None), "action_scoring_parent", None)
+            if getattr(getattr(parent, "req", None), "rid", None) == request_id:
+                related.add(req.rid)
+        return related
+
+    def _finish_abort_settlements(self) -> None:
+        live_ids = {
+            req.rid for req in self._abort_batch_requests()
+            if (getattr(req, "_omni_data", None) is not None
+                or req.req_pool_idx is not None or req.mamba_pool_idx is not None)
+        }
+        for request_id, (related, future) in tuple(self._abort_settlements.items()):
+            if not future.cancelled() and related & live_ids:
+                continue
+            del self._abort_settlements[request_id]
+            if future.set_running_or_notify_cancel():
+                future.set_result(None)
 
     def _abort_on_scheduler_thread(
         self, request_id: str, *, defer_running_cleanup: bool, _internal: bool

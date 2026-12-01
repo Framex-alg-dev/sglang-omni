@@ -28,7 +28,9 @@ from sglang_omni.serve.action_decision.service import (
     create_action_decision_app,
 )
 from sglang_omni.serve.agent_prompt_snapshot import decode_action_prompt_snapshot
-from sglang_omni.serve.streaming_request import StreamedMedia
+from sglang_omni.serve.streaming_request import (
+    StreamedMedia, StreamedRequestAlreadyCancelled, StreamedRequestCancelFailed,
+)
 
 
 import os
@@ -638,6 +640,58 @@ def test_health_rejects_traffic_until_enabled_startup_warmup_is_ready() -> None:
         assert response.json()["ok"] is True
 
 
+@pytest.mark.parametrize("cleanup_failed", [False, True])
+@pytest.mark.parametrize("late_success", [False, True])
+def test_shared_decisions_observe_one_cleanup_outcome(cleanup_failed: bool, late_success: bool) -> None:
+    async def run() -> None:
+        started, cleanup_started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        aborts = []
+
+        class Client(_FakeClient):
+            async def abort_and_wait(self, request_id):
+                aborts.append(request_id)
+                cleanup_started.set()
+                await release.wait()
+                if cleanup_failed:
+                    raise RuntimeError("no cleanup receipt")
+
+        class Engine(ActionDecisionEngine):
+            async def _decide_once(self, request):
+                started.set()
+                await cleanup_started.wait()
+                if late_success:
+                    return object()
+                raise asyncio.CancelledError()
+
+        engine = Engine(Client(), config=_config(), registry=_registry())
+        request = _request(DecisionChannel.BODY)
+        async with asyncio.timeout(2):
+            first = asyncio.create_task(engine.decide(request))
+            await started.wait()
+            second = asyncio.create_task(engine.decide(request))
+            cancelling = asyncio.create_task(engine.cancel(request.request_id, confirm_cleanup=True))
+            await cleanup_started.wait()
+            duplicate_cancel = asyncio.create_task(engine.cancel(request.request_id, confirm_cleanup=True))
+            replay = asyncio.create_task(engine.decide(request))
+            await asyncio.sleep(0)
+            assert not first.done() and not second.done() and not replay.done()
+            release.set()
+            results = await asyncio.gather(first, second, replay, return_exceptions=True)
+            expected = StreamedRequestCancelFailed if cleanup_failed else StreamedRequestAlreadyCancelled
+            assert all(isinstance(result, expected) for result in results), results
+            with pytest.raises(expected):
+                await engine.decide(request)
+            cancel_results = await asyncio.gather(cancelling, duplicate_cancel, return_exceptions=True)
+            if cleanup_failed:
+                assert all(isinstance(result, RuntimeError) for result in cancel_results)
+            else:
+                assert cancel_results == [None, None]
+            assert request.request_id not in engine._completed
+            assert aborts == [request.request_id]
+
+    asyncio.run(run())
+
+
 def test_recall_websocket_replaces_the_old_decision_endpoint() -> None:
     client = _FakeClient()
     app = create_action_decision_app(client, config=_config())
@@ -832,6 +886,13 @@ def test_action_recall_decision_mode_uploads_camera_then_reuses_connection() -> 
                               "payload": {**payload, "prompt_snapshot": _raw_action_snapshot()}})
                 assert ws.receive_json()["type"] == "request.ready"
                 if request_id == "camera":
+                    assert not any(name == b"x-framex-action-recall"
+                                   for name, _ in ws.extra_headers)
+                    ws.send_json({"type": "request.cancel", "request_id": request_id})
+                    assert ws.receive_json() == {"type": "request.cancelled", "request_id": request_id}
+                    ws.send_json({"type": "request.start", "contract_version": 2, "request_id": request_id,
+                                  "payload": {**payload, "prompt_snapshot": _raw_action_snapshot()}})
+                    assert ws.receive_json()["type"] == "request.ready"
                     jpeg = b"\xff\xd8\xff\xd9"
                     ws.send_json({"type": "input.media", "request_id": request_id, "media_id": "image-0",
                                   "kind": "image", "evidence_role": "user_camera", "encoding": "image/jpeg",

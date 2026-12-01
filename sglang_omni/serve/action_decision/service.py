@@ -11,6 +11,7 @@ import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, replace
+from enum import Enum
 from typing import Any, Protocol
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
@@ -21,8 +22,11 @@ from sglang_omni.serve.http_request_logs import install_framex_http_logging
 from sglang_omni.serve.model_io import get_model_io_recorder
 from sglang_omni.serve.streaming_request import (
     ACTION_RECALL_DECISION_MODE,
+    CONFIRMED_STREAM_CANCEL,
     StreamedMedia,
     StreamedRequest,
+    StreamedRequestAlreadyCancelled,
+    StreamedRequestCancelFailed,
     media_data_uri,
     serve_streamed_requests,
 )
@@ -63,6 +67,8 @@ class CompletionClient(Protocol):
     ) -> Any: ...
 
     async def abort(self, request_id: str) -> Any: ...
+
+    async def abort_and_wait(self, request_id: str) -> None: ...
 
 
 def _action_agent_request(request: ActionDecisionRequest) -> dict[str, Any]:
@@ -263,6 +269,18 @@ class ActionDecisionConfig:
             raise ValueError("action-decision limits must be positive")
 
 
+class _CancellationOutcome(Enum):
+    CONFIRMED = "confirmed"
+    UNCONFIRMED = "unconfirmed"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class _RequestCancellation:
+    confirm_cleanup: bool
+    task: asyncio.Task
+
+
 class ActionDecisionEngine:
     def __init__(
         self,
@@ -286,7 +304,8 @@ class ActionDecisionEngine:
         self._lock = asyncio.Lock()
         self._completed: OrderedDict[str, tuple[str, ActionDecision]] = OrderedDict()
         self._inflight: dict[str, tuple[str, asyncio.Task[ActionDecision]]] = {}
-        self._cancelled: OrderedDict[str, None] = OrderedDict()
+        self._cancelling: dict[str, _RequestCancellation] = {}
+        self._cancelled: OrderedDict[str, _CancellationOutcome] = OrderedDict()
 
     async def warmup(self, *, timeout_s: float = 30.0) -> dict[str, Any]:
         """Compile the exact Action decision path before accepting traffic."""
@@ -364,42 +383,43 @@ class ActionDecisionEngine:
             raise ValueError("action decision requires Agent prompt_snapshot")
         digest = _request_digest(request)
         async with self._lock:
-            if request.request_id in self._cancelled:
-                raise asyncio.CancelledError("logical_body_request_cancelled")
-            completed = self._completed.get(request.request_id)
-            if completed is not None:
-                if completed[0] != digest:
-                    raise ValueError("request_id was reused with different input")
-                self._completed.move_to_end(request.request_id)
-                emit_structured_log(
-                    "action",
-                    "action_decision_idempotent_replay",
-                    component="action_decision",
-                    request_id=request.request_id,
-                    session_id=request.session_id,
-                    turn_id=request.trace_turn_id or request.turn_id,
-                    decision_point_id=request.decision_point_id,
-                    channel=request.channel.value,
-                )
-                return completed[1]
-            inflight = self._inflight.get(request.request_id)
-            if inflight is not None:
-                if inflight[0] != digest:
-                    raise ValueError("request_id was reused with different input")
-                task = inflight[1]
-            else:
-                task = asyncio.create_task(
-                    self._decide_once(request),
-                    name=f"action-decision:{request.channel.value}:{request.request_id}",
-                )
-                self._inflight[request.request_id] = (digest, task)
-                task.add_done_callback(
-                    lambda finished, current=request, current_digest=digest: (
-                        asyncio.create_task(
-                            self._settle(current, current_digest, finished)
+            cancellation = self._cancellation_state(request.request_id)
+            if cancellation is None:
+                completed = self._completed.get(request.request_id)
+                if completed is not None:
+                    if completed[0] != digest:
+                        raise ValueError("request_id was reused with different input")
+                    self._completed.move_to_end(request.request_id)
+                    emit_structured_log(
+                        "action",
+                        "action_decision_idempotent_replay",
+                        component="action_decision",
+                        request_id=request.request_id,
+                        session_id=request.session_id,
+                        turn_id=request.trace_turn_id or request.turn_id,
+                        decision_point_id=request.decision_point_id,
+                        channel=request.channel.value,
+                    )
+                    return completed[1]
+                inflight = self._inflight.get(request.request_id)
+                if inflight is not None:
+                    if inflight[0] != digest:
+                        raise ValueError("request_id was reused with different input")
+                    task = inflight[1]
+                else:
+                    task = asyncio.create_task(
+                        self._decide_once(request),
+                        name=f"action-decision:{request.channel.value}:{request.request_id}",
+                    )
+                    self._inflight[request.request_id] = (digest, task)
+                    task.add_done_callback(
+                        lambda finished, current=request, current_digest=digest: (
+                            asyncio.create_task(
+                                self._settle(current, current_digest, finished)
+                            )
                         )
                     )
-                )
+        await self._raise_cancellation(cancellation)
         try:
             decision = await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -413,8 +433,11 @@ class ActionDecisionEngine:
                 decision_point_id=request.decision_point_id,
                 channel=request.channel.value,
             )
+            if not asyncio.current_task().cancelling():
+                await self._raise_cancellation(self._cancellation_state(request.request_id))
             raise
         except Exception as exc:
+            await self._raise_cancellation(self._cancellation_state(request.request_id))
             emit_structured_log(
                 "error",
                 "action_decision_failed",
@@ -429,27 +452,79 @@ class ActionDecisionEngine:
             )
             raise
         await self._settle(request, digest, task)
+        await self._raise_cancellation(self._cancellation_state(request.request_id))
         return decision
 
-    async def cancel(self, request_id: str) -> None:
-        """Remove API waiters as well as requests already in model scheduling."""
-        async with self._lock:
-            self._cancelled[request_id] = None
-            self._cancelled.move_to_end(request_id)
-            while len(self._cancelled) > self.config.idempotency_cache_size:
-                self._cancelled.popitem(last=False)
-            entry = self._inflight.get(request_id)
-            task = entry[1] if entry is not None else None
-            if task is not None:
-                task.cancel("logical_body_request_cancelled")
+    def _cancellation_state(self, request_id: str) -> _RequestCancellation | _CancellationOutcome | None:
+        return self._cancelling.get(request_id) or self._cancelled.get(request_id)
+
+    @staticmethod
+    async def _raise_cancellation(state: _RequestCancellation | _CancellationOutcome | None) -> None:
+        if state is None:
+            return
+        if isinstance(state, _RequestCancellation):
+            try:
+                await asyncio.shield(state.task)
+            except Exception as exc:
+                raise StreamedRequestCancelFailed("recall cleanup failed") from exc
+            state = _CancellationOutcome.CONFIRMED if state.confirm_cleanup else _CancellationOutcome.UNCONFIRMED
+        if state is _CancellationOutcome.CONFIRMED:
+            raise StreamedRequestAlreadyCancelled("recall request was cancelled")
+        if state is _CancellationOutcome.FAILED:
+            raise StreamedRequestCancelFailed("recall cleanup failed")
+        raise asyncio.CancelledError("logical_body_request_cancelled")
+
+    async def cancel(self, request_id: str, *, confirm_cleanup: bool = False) -> None:
+        """All waiters on this logical request share one cleanup operation."""
+        while True:
+            async with self._lock:
+                if self._cancelled.get(request_id) is _CancellationOutcome.CONFIRMED:
+                    return
+                pending = self._cancelling.get(request_id)
+                if pending is None:
+                    self._completed.pop(request_id, None)
+                    inflight = self._inflight.get(request_id)
+                    model_task = inflight[1] if inflight is not None else None
+                    task = asyncio.create_task(self._cancel_request(request_id, model_task, confirm_cleanup))
+                    task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+                    pending = _RequestCancellation(confirm_cleanup, task)
+                    self._cancelling[request_id] = pending
+            if not confirm_cleanup or pending.confirm_cleanup:
+                await asyncio.shield(pending.task)
+                return
+            # A transport disconnect can start best-effort cleanup first. An
+            # explicit cancellation must still collect physical confirmations.
+            await asyncio.gather(asyncio.shield(pending.task), return_exceptions=True)
+
+    async def _cancel_request(
+        self, request_id: str, model_task: asyncio.Task | None, confirm_cleanup: bool,
+    ) -> None:
+        outcome = _CancellationOutcome.FAILED
+        if not confirm_cleanup and model_task is not None:
+            model_task.cancel("logical_body_request_cancelled")
         try:
-            await self._client.abort(request_id)
+            try:
+                if confirm_cleanup:
+                    await self._client.abort_and_wait(request_id)
+                else:
+                    await self._client.abort(request_id)
+            finally:
+                if model_task is not None:
+                    if not model_task.done():
+                        model_task.cancel("logical_body_request_cancelled")
+                    await asyncio.gather(model_task, return_exceptions=True)
+            outcome = _CancellationOutcome.CONFIRMED if confirm_cleanup else _CancellationOutcome.UNCONFIRMED
         finally:
-            if task is not None:
-                await asyncio.gather(task, return_exceptions=True)
+            async with self._lock:
+                self._cancelled[request_id] = outcome
+                self._cancelled.move_to_end(request_id)
+                while len(self._cancelled) > self.config.idempotency_cache_size:
+                    self._cancelled.popitem(last=False)
+                self._cancelling.pop(request_id)
         emit_structured_log("action", "action_decision_cancel_terminal",
                             component="action_decision", request_id=request_id,
-                            api_waiter_removed=True, model_abort_requested=True)
+                            api_waiter_removed=True, model_abort_requested=True,
+                            model_cleanup_confirmed=confirm_cleanup)
 
     async def _settle(
         self,
@@ -461,7 +536,8 @@ class ActionDecisionEngine:
             current = self._inflight.get(request.request_id)
             if current is not None and current[1] is task:
                 self._inflight.pop(request.request_id, None)
-            if task.cancelled() or task.exception() is not None:
+            if (task.cancelled() or task.exception() is not None
+                    or self._cancellation_state(request.request_id) is not None):
                 return
             self._completed[request.request_id] = (digest, task.result())
             self._completed.move_to_end(request.request_id)
@@ -1125,9 +1201,12 @@ def create_action_decision_app(
                 decision = await _decide_with_service_log(
                     engine, decision_request, operation="action_recall"
                 )
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as exc:
                 if asyncio.current_task().cancelling():
-                    await engine.cancel(decision_request.request_id)
+                    await engine.cancel(
+                        decision_request.request_id,
+                        confirm_cleanup=exc.args == (CONFIRMED_STREAM_CANCEL,),
+                    )
                     raise
                 raise ValueError("recall request was cancelled") from None
             sent_requests[streamed.request_id] = decision_request
@@ -1150,6 +1229,9 @@ def create_action_decision_app(
                 total_ms=total_ms,
             )
 
+        def cancel_settled(request_id: str) -> None:
+            sent_requests.pop(request_id, None)
+
         await serve_streamed_requests(
             websocket, recall, expected_authorization=f"Bearer {config.token}",
             max_requests=4, max_media_items=3, max_item_bytes=MAX_RECALL_AUDIO_BYTES,
@@ -1158,6 +1240,7 @@ def create_action_decision_app(
             media_limits=lambda payload: (64, 32 * 1024 * 1024)
             if payload.get("mode") == ACTION_RECALL_DECISION_MODE else (3, MAX_RECALL_AUDIO_BYTES),
             on_response_sent=response_sent,
+            on_cancel_settled=cancel_settled,
         )
 
     if performance_token is not None:
