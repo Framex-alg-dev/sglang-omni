@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
 
 from sglang_omni.pipeline.control_plane import CoordinatorControlPlane
+from sglang_omni.proto.admin import ACTION_ABORT_SETTLEMENT
 from sglang_omni.profiler.event_recorder import emit as _emit_event
 from sglang_omni.proto import (
     AbortMessage,
@@ -93,6 +94,7 @@ class Coordinator:
         # Abort messages carry only the request ID. A strongly held task keeps
         # local admission closed and lets the broadcast survive caller cancellation.
         self._abort_tasks: dict[str, asyncio.Task[bool]] = {}
+        self._confirmed_aborts: set[str] = set()
         self._admin_ops: dict[str, _AdminPendingOperation] = {}
         self._admin_lock = asyncio.Lock()
 
@@ -161,7 +163,18 @@ class Coordinator:
         stages: Sequence[str] | None = None,
         timeout_s: float = 60.0,
     ) -> dict[str, Any]:
-        """Run an administrative operation against one or more stages."""
+        """Serialize administrative control commands independently of request cancellation."""
+        async with self._admin_lock:
+            return await self._dispatch_admin(action, payload, stages=stages, timeout_s=timeout_s)
+
+    async def _dispatch_admin(
+        self,
+        action: str,
+        payload: dict[str, Any] | None,
+        *,
+        stages: Sequence[str] | None = None,
+        timeout_s: float,
+    ) -> dict[str, Any]:
         if not self._running:
             raise RuntimeError("Coordinator is not running")
 
@@ -184,21 +197,20 @@ class Coordinator:
             timeout_s=timeout_s,
         )
 
-        async with self._admin_lock:
-            self._admin_ops[op_id] = pending
-            try:
-                for stage_name in target_stages:
-                    info = self._stages[stage_name]
-                    await self.control_plane.send_admin(
-                        stage_name,
-                        info.control_endpoint,
-                        AdminMessage(operation=operation),
-                    )
+        self._admin_ops[op_id] = pending
+        try:
+            for stage_name in target_stages:
+                info = self._stages[stage_name]
+                await self.control_plane.send_admin(
+                    stage_name,
+                    info.control_endpoint,
+                    AdminMessage(operation=operation),
+                )
 
-                assert pending.future is not None
-                results = await asyncio.wait_for(pending.future, timeout=timeout_s)
-            finally:
-                self._admin_ops.pop(op_id, None)
+            assert pending.future is not None
+            results = await asyncio.wait_for(pending.future, timeout=timeout_s)
+        finally:
+            self._admin_ops.pop(op_id, None)
 
         return self._aggregate_admin_results(
             op_id=op_id,
@@ -494,12 +506,51 @@ class Coordinator:
         )
         return await asyncio.shield(abort_task)
 
+    async def abort_and_wait(self, request_id: str, *, timeout_s: float = 2.5) -> None:
+        """Fence the ID until all model stages finish targeted cancellation."""
+        while (prior := self._abort_tasks.get(request_id)) is not None:
+            is_confirmed = request_id in self._confirmed_aborts
+            await asyncio.shield(prior)
+            if is_confirmed:
+                return
+            if self._abort_tasks.get(request_id) is prior:
+                self._abort_tasks.pop(request_id)
+        task = asyncio.create_task(self._run_confirmed_abort(request_id, timeout_s))
+        self._confirmed_aborts.add(request_id)
+        self._abort_tasks[request_id] = task
+        task.add_done_callback(lambda done: self._on_abort_task_done(request_id, done))
+        await asyncio.shield(task)
+
+    async def _run_confirmed_abort(self, request_id: str, timeout_s: float) -> bool:
+        try:
+            result = await asyncio.wait_for(
+                self._dispatch_admin(
+                    ACTION_ABORT_SETTLEMENT, {"request_id": request_id}, timeout_s=timeout_s,
+                ),
+                timeout=timeout_s,
+            )
+            receipts = [
+                rank for stage in result["results"]
+                for rank in (stage["data"].get("rank_results") or (stage,))
+            ]
+            if not result["success"] or not all(
+                rank["data"].get("request_cleanup_confirmed") is True for rank in receipts
+            ):
+                raise RuntimeError("model stages did not confirm Action request cleanup")
+        except Exception:
+            # Cancel best effort even when physical settlement cannot be confirmed.
+            await self._run_abort(request_id)
+            raise
+        return await self._finish_abort(request_id)
+
     async def _run_abort(
         self,
         request_id: str,
     ) -> bool:
         await self.control_plane.broadcast_abort(AbortMessage(request_id=request_id))
+        return await self._finish_abort(request_id)
 
+    async def _finish_abort(self, request_id: str) -> bool:
         info = self._requests.get(request_id)
         if info is None:
             return False
@@ -532,6 +583,7 @@ class Coordinator:
     ) -> None:
         if self._abort_tasks.get(request_id) is task:
             self._abort_tasks.pop(request_id, None)
+            self._confirmed_aborts.discard(request_id)
         if task.cancelled():
             logger.warning("Coordinator abort task cancelled for req=%s", request_id)
             return
@@ -688,6 +740,9 @@ class Coordinator:
                 result.op_id,
                 result.stage,
             )
+            return
+        if result.action != pending.action or result.stage not in pending.expected_stages:
+            logger.warning("Ignoring mismatched admin result op=%s stage=%s", result.op_id, result.stage)
             return
         pending.results[result.stage] = result
         if (

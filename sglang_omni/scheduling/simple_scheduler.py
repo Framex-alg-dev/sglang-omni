@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+from concurrent.futures import Future
 import inspect
 import logging
 import queue as _queue_mod
@@ -68,6 +69,8 @@ class SimpleScheduler:
         self._release_session_callback = release_session_callback
         self._aborted: set[str] = set()
         self._abort_lock = threading.Lock()
+        self._computing: set[str] = set()
+        self._abort_settlements: dict[str, Future[None]] = {}
         self._running = False
         self._pending_messages: collections.deque[IncomingMessage] = collections.deque()
 
@@ -95,6 +98,35 @@ class SimpleScheduler:
             self._aborted.discard(request_id)
         self._cleanup_aborted_request(request_id)
         return True
+
+    def _claim_compute(self, batch: list[IncomingMessage]) -> list[IncomingMessage]:
+        # Claim under the abort lock so a queued item cannot start after acknowledgement.
+        with self._abort_lock:
+            batch = [msg for msg in batch if msg.request_id not in self._aborted]
+            self._computing.update(msg.request_id for msg in batch)
+        return batch
+
+    def _finish_compute(self, batch: list[IncomingMessage]) -> None:
+        with self._abort_lock:
+            for msg in batch:
+                self._computing.discard(msg.request_id)
+                future = self._abort_settlements.pop(msg.request_id, None)
+                if future is not None and future.set_running_or_notify_cancel():
+                    future.set_result(None)
+
+    def abort_and_wait(self, request_id: str) -> Future[None]:
+        """Abort queued work and hold the receipt until running compute returns."""
+        self.abort(request_id)
+        with self._abort_lock:
+            if request_id in self._computing:
+                future = self._abort_settlements.get(request_id)
+                if future is None or future.cancelled():
+                    future = Future()
+                    self._abort_settlements[request_id] = future
+                return future
+        future = Future()
+        future.set_result(None)
+        return future
 
     def _message_cost(self, msg: IncomingMessage) -> int:
         if self._request_cost_fn is None or msg.type != "new_request":
@@ -234,14 +266,15 @@ class SimpleScheduler:
                     if self._consume_if_aborted(msg.request_id):
                         continue
                     batch = [msg]
+                    claimed = []
                     try:
-                        batch = self._collect_batch(msg)
-                        self._run_batch(batch, loop)
+                        claimed = self._claim_compute(self._collect_batch(msg))
+                        self._run_batch(claimed, loop)
                     except Exception as exc:
                         logger.exception(
                             "SimpleScheduler: compute_fn failed for %s", msg.request_id
                         )
-                        for failed_msg in batch:
+                        for failed_msg in claimed or batch:
                             if self._consume_if_aborted(failed_msg.request_id):
                                 continue
                             self._emit_error(
@@ -249,6 +282,8 @@ class SimpleScheduler:
                                 exc,
                                 self.outbox,
                             )
+                    finally:
+                        self._finish_compute(claimed)
         finally:
             loop.close()
 
@@ -280,7 +315,8 @@ class SimpleScheduler:
                     continue
                 if msg.type != "new_request":
                     continue
-                if self._consume_if_aborted(msg.request_id):
+                claimed = self._claim_compute([msg])
+                if not claimed:
                     continue
                 try:
                     result = await asyncio.to_thread(
@@ -296,6 +332,8 @@ class SimpleScheduler:
                         "SimpleScheduler: compute_fn failed for %s", msg.request_id
                     )
                     self._emit_error(msg.request_id, exc, self.outbox)
+                finally:
+                    self._finish_compute(claimed)
 
         bridge_task = asyncio.create_task(bridge_inbox())
         worker_tasks = [

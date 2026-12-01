@@ -247,3 +247,31 @@ def test_default_max_concurrency_is_one_for_backcompat() -> None:
     )
 
     assert [out.request_id for out in outputs] == ["req-1", "req-2"]
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_cancel_receipt_waits_for_in_progress_compute(concurrency: int) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def compute(payload):
+        started.set()
+        assert release.wait(timeout=2)
+        return payload
+
+    scheduler = SimpleScheduler(compute, max_concurrency=concurrency)
+    thread = threading.Thread(target=scheduler.start, daemon=True)
+    thread.start()
+    try:
+        scheduler.inbox.put(IncomingMessage("camera", "new_request", "frame"))
+        assert started.wait(timeout=1)
+        receipt = scheduler.abort_and_wait("camera")
+        assert not receipt.done()
+        release.set()
+        receipt.result(timeout=1)
+        assert scheduler.outbox.empty()
+    finally:
+        release.set()
+        scheduler.stop()
+        thread.join(timeout=2)
+    assert not thread.is_alive()
