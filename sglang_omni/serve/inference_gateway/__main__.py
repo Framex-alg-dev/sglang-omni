@@ -15,14 +15,10 @@ from sglang_omni.utils.framex_service_logs import (
 )
 
 
-def _bearer(name: str, *, fallback: str | tuple[str, ...] | None = None) -> str:
+def _bearer(name: str, *, fallback: str | None = None) -> str:
     value = os.environ.get(name, "").strip()
     if not value and fallback:
-        names = (fallback,) if isinstance(fallback, str) else fallback
-        for candidate in names:
-            value = os.environ.get(candidate, "").strip()
-            if value:
-                break
+        value = os.environ.get(fallback, "").strip()
     return f"Bearer {value}" if value else ""
 
 
@@ -81,10 +77,7 @@ def main() -> None:
                 ),
                 _bearer(
                     "SGLANG_OMNI_ACTION_DECISION_TOKEN",
-                    fallback=(
-                        "SGLANG_OMNI_INTERNAL_MODEL_TOKEN",
-                        "SGLANG_OMNI_PERFORMANCE_CONTROL_TOKEN",
-                    ),
+                    fallback="SGLANG_OMNI_INTERNAL_MODEL_TOKEN",
                 ),
             ),
             "expression": UpstreamStage(
@@ -94,23 +87,7 @@ def main() -> None:
                 ),
                 _bearer(
                     "SGLANG_OMNI_ACTION_DECISION_TOKEN",
-                    fallback=(
-                        "SGLANG_OMNI_INTERNAL_MODEL_TOKEN",
-                        "SGLANG_OMNI_PERFORMANCE_CONTROL_TOKEN",
-                    ),
-                ),
-            ),
-            "performance": UpstreamStage(
-                os.environ.get(
-                    "SGLANG_OMNI_GATEWAY_PERFORMANCE_URL",
-                    "ws://127.0.0.1:18004/v1/performance-control/realtime",
-                ),
-                _bearer(
-                    "SGLANG_OMNI_PERFORMANCE_CONTROL_TOKEN",
-                    fallback=(
-                        "SGLANG_OMNI_ACTION_DECISION_TOKEN",
-                        "SGLANG_OMNI_INTERNAL_MODEL_TOKEN",
-                    ),
+                    fallback="SGLANG_OMNI_INTERNAL_MODEL_TOKEN",
                 ),
             ),
         },

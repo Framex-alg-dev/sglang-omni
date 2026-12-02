@@ -155,36 +155,33 @@ def test_action_uses_agent_snapshot_without_knowledge_io(monkeypatch):
     monkeypatch.setenv("KNOWLEDGE_PROMPT_ENABLED", "true")
     app = create_action_decision_app(model, config=_config())
     payload = {
-        "request_id": "one",
+        "mode": "decision",
         "session_id": "session",
-        "turn_id": "one",
         "decision_point_id": "point",
         "channel": "body",
         "text": "挥手",
         "runtime_context": {"prompt_profile": "e67_v116_step695_fp8"},
-        "prompt_snapshot": _raw_action_snapshot("AGENT-FIRST"),
     }
-    with TestClient(app) as client:
-        response = client.post(
-            "/v1/action-decision",
-            headers={"Authorization": "Bearer secret"},
-            json=payload,
-        )
-        assert response.status_code == 200, response.text
-        assert model.requests[-1][1].messages[0].content == "AGENT-FIRST"
-
-        payload.update(
-            request_id="two",
-            turn_id="two",
-            prompt_snapshot=_raw_action_snapshot("AGENT-SECOND"),
-        )
-        response = client.post(
-            "/v1/action-decision",
-            headers={"Authorization": "Bearer secret"},
-            json=payload,
-        )
-        assert response.status_code == 200, response.text
-        assert model.requests[-1][1].messages[0].content == "AGENT-SECOND"
+    with TestClient(app).websocket_connect(
+        "/v1/action-recall", headers={"Authorization": "Bearer secret"},
+    ) as socket:
+        for request_id, prompt in [("one", "AGENT-FIRST"), ("two", "AGENT-SECOND")]:
+            socket.send_json({
+                "type": "request.start",
+                "contract_version": 2,
+                "request_id": request_id,
+                "payload": {
+                    **payload,
+                    "request_id": request_id,
+                    "turn_id": request_id,
+                    "prompt_snapshot": _raw_action_snapshot(prompt),
+                },
+            })
+            assert socket.receive_json()["type"] == "request.ready"
+            socket.send_json({"type": "request.commit", "request_id": request_id})
+            response = socket.receive_json()
+            assert response["type"] == "response.completed", response
+            assert model.requests[-1][1].messages[0].content == prompt
 
 
 def test_router_never_loads_knowledge_inside_omni(monkeypatch):

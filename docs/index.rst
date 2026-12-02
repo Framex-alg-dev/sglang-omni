@@ -72,6 +72,8 @@ Supported Models
    :caption: Operations
 
    operations/environment.md
+   operations/staging_omni_handoff.md
+   operations/staging_omni_interfaces.md
 
 
 .. toctree::

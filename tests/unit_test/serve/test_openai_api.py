@@ -111,6 +111,25 @@ def _fault_client(model_name: str, error: str = "cuda out of memory") -> Client:
     return Client(FaultInjectingCoordinator(MODEL_FAMILIES[model_name], error=error))
 
 
+def test_reply_can_disable_legacy_action_endpoints() -> None:
+    model = _fault_client("qwen3-omni")
+    app = create_app(model, enable_legacy_action_endpoints=False)
+    paths = {route.path for route in app.routes}
+    assert {"/health", "/v1/chat/completions", "/v1/chat/completions/realtime"} <= paths
+    assert {
+        "/v1/action-scores",
+        "/v1/performance-control",
+        "/v1/performance-control/realtime",
+    }.isdisjoint(paths)
+
+    generic_paths = {route.path for route in create_app(model).routes}
+    assert {
+        "/v1/action-scores",
+        "/v1/performance-control",
+        "/v1/performance-control/realtime",
+    } <= generic_paths
+
+
 class SuccessfulSpeechClient:
     def __init__(self, *, sample_rate: int = 24000) -> None:
         self.sample_rate = sample_rate

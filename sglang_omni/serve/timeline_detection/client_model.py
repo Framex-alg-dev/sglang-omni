@@ -57,6 +57,7 @@ logger = logging.getLogger(__name__)
 
 
 DIRECT_E50_PREFILL_TIMEOUT_SECONDS = 30.0
+EVENT1115_INFERENCE_INTERVAL_MS = 500
 
 
 class CompletionClient(Protocol):
@@ -113,7 +114,7 @@ class SglangClientTimelineDetectionModel:
         serving_model_id: str | None = None,
         direct_profile: DirectE50Profile | None = None,
         max_attempts: int = 2,
-        inference_interval_ms: int = 3_000,
+        inference_interval_ms: int | None = None,
         window_ms: int = 10_000,
         max_window_bytes: int = 32 * 1024 * 1024,
     ) -> None:
@@ -154,7 +155,9 @@ class SglangClientTimelineDetectionModel:
                 "debug profile"
             )
         first_hit_1s = direct_profile.protocol == EVENT1115_PROTOCOL
-        allowed_intervals = {500} if first_hit_1s else {1_000, 3_000}
+        if inference_interval_ms is None:
+            inference_interval_ms = EVENT1115_INFERENCE_INTERVAL_MS if first_hit_1s else 3_000
+        allowed_intervals = {EVENT1115_INFERENCE_INTERVAL_MS} if first_hit_1s else {1_000, 3_000}
         if inference_interval_ms not in allowed_intervals or window_ms != 10_000:
             expected_intervals = ", ".join(
                 str(value) for value in sorted(allowed_intervals)

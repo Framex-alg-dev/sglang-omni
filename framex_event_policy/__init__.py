@@ -1,1 +1,1 @@
-"""Model-independent FrameX event policy; no transport, SDK or deployment state."""
+"""Timeline event IDs and detection window contracts."""

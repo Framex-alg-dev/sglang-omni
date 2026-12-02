@@ -997,7 +997,6 @@ def create_action_decision_app(
     client: CompletionClient,
     *,
     config: ActionDecisionConfig,
-    performance_token: str | None = None,
 ) -> FastAPI:
     engine = ActionDecisionEngine(client, config=config)
     app = FastAPI(title="sglang-omni-action-decision", version="1")
@@ -1050,40 +1049,6 @@ def create_action_decision_app(
             },
             status_code=200 if ready else 503,
         )
-
-    @app.post("/v1/action-decision")
-    async def decide(request: Request) -> JSONResponse:
-        request_started = time.perf_counter()
-        authenticate(request)
-        body = await request.body()
-        if len(body) > config.max_body_bytes:
-            raise HTTPException(status_code=413, detail="request body too large")
-        try:
-            raw = json.loads(body)
-            if isinstance(raw, dict):
-                _adopt_stream_log_request_id(
-                    raw,
-                    request.state.framex_request_id,
-                    root_session_id=request.state.framex_root_session_id,
-                )
-            decision_request = _parse_request(raw, media=(), config=config)
-            _emit_action_agent_request(
-                decision_request, operation="action_decision", transport="http"
-            )
-            decision = await _decide_with_service_log(
-                engine, decision_request, operation="action_decision"
-            )
-        except (json.JSONDecodeError, TypeError, ValueError) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        response = _with_prompt_receipt(decision.to_dict(), decision_request)
-        _emit_action_agent_response(
-            decision_request,
-            response,
-            operation="action_decision",
-            transport="http",
-            total_ms=(time.perf_counter() - request_started) * 1000.0,
-        )
-        return JSONResponse(response)
 
     @app.post("/v1/action-recall")
     async def recall_audio(request: Request) -> JSONResponse:
@@ -1241,21 +1206,6 @@ def create_action_decision_app(
             if payload.get("mode") == ACTION_RECALL_DECISION_MODE else (3, MAX_RECALL_AUDIO_BYTES),
             on_response_sent=response_sent,
             on_cancel_settled=cancel_settled,
-        )
-
-    if performance_token is not None:
-        normalized_performance_token = performance_token.strip()
-        if not normalized_performance_token:
-            raise ValueError("performance control token must not be empty")
-        from sglang_omni.serve.performance_control.service import (
-            register_performance_control,
-        )
-
-        app.state.client = client
-        register_performance_control(
-            app,
-            token=normalized_performance_token,
-            service="omni-action-worker",
         )
 
     return app
