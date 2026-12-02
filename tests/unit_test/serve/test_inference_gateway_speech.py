@@ -22,7 +22,10 @@ class _AudioStream(httpx.AsyncByteStream):
 
 
 @pytest.mark.asyncio
-async def test_mixed_language_final_reply_is_one_upstream_request() -> None:
+@pytest.mark.parametrize("instruction", ["自然地说", "放慢语速，轻声安抚"])
+async def test_mixed_language_final_reply_is_one_upstream_request(
+    instruction: str,
+) -> None:
     requests: list[dict[str, object]] = []
     request_headers: list[httpx.Headers] = []
 
@@ -56,7 +59,7 @@ async def test_mixed_language_final_reply_is_one_upstream_request() -> None:
         result = await synthesizer.synthesize(
             text=text,
             voice="spk-1",
-            instruction="自然地说",
+            instruction=instruction,
             audio_sink=collect,
             request_id="req_0123456789abcdfg",
             root_session_id="root-1",
@@ -69,7 +72,7 @@ async def test_mixed_language_final_reply_is_one_upstream_request() -> None:
             "text": text,
             "speaker_id": "spk-1",
             "seed": 0,
-            "instruct": "自然地说",
+            "instruct": instruction,
         }
     ]
     assert request_headers[0]["X-Request-ID"] == "req_0123456789abcdfg"

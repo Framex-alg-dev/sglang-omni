@@ -440,15 +440,15 @@ async def _run_server(
     service_role = os.environ.get(
         "SGLANG_OMNI_SERVICE_ROLE", "openai"
     ).strip().lower()
-    if service_role not in {
-        "openai",
+    openai_api_role = service_role in {"openai", "reply"}
+    if not openai_api_role and service_role not in {
         "task-classification",
         "timeline-detection",
         "decision-services",
         "action-decision",
     }:
         raise ValueError(
-            "SGLANG_OMNI_SERVICE_ROLE must be openai, task-classification, "
+            "SGLANG_OMNI_SERVICE_ROLE must be openai, reply, task-classification, "
             "timeline-detection, decision-services, or action-decision"
         )
     if service_role in {"task-classification", "decision-services"}:
@@ -475,7 +475,7 @@ async def _run_server(
                 "SGLANG_OMNI_ACTION_DECISION_TOKEN is required for the "
                 "action-decision service role"
             )
-    if service_role != "openai" and not os.environ.get(
+    if not openai_api_role and not os.environ.get(
         "SGLANG_OMNI_MODEL_VERSION", ""
     ).strip():
         raise ValueError(
@@ -497,6 +497,7 @@ async def _run_server(
         )
     framex_service = {
         "openai": "omni-reply-worker",
+        "reply": "omni-reply-worker",
         "task-classification": "omni-reply-worker",
         "decision-services": "omni-reply-worker",
         "timeline-detection": "omni-event-worker",
@@ -504,7 +505,7 @@ async def _run_server(
     }.get(service_role)
     # Validate the server-authoritative catalog before allocating model/GPU
     # resources. The import and load stay out of the development-only path.
-    if service_role == "openai":
+    if openai_api_role:
         global_action_catalog, prewarm_global_action_catalog = (
             _load_production_action_catalog_support()
         )
@@ -515,6 +516,14 @@ async def _run_server(
             len(global_action_catalog.categories),
             global_action_catalog.candidate_count,
         )
+
+    if service_role == "timeline-detection":
+        from sglang_omni.serve.timeline_detection.event1115 import EVENT1115_PROTOCOL
+
+        # The preprocessing subprocess uses this setting to keep all frames
+        # in the already sampled 1115 video window.
+        protocol_env = "SGLANG_OMNI_TIMELINE_MODEL_PROTOCOL"
+        os.environ[protocol_env] = os.environ.get(protocol_env, EVENT1115_PROTOCOL).strip()
 
     # Keep the production startup order: validate its authoritative catalog,
     # then check the port immediately before allocating model resources.
@@ -685,18 +694,14 @@ async def _run_server(
                 "SGLANG_OMNI_TIMELINE_MODEL_VERSION",
                 os.environ.get("SGLANG_OMNI_MODEL_VERSION", ""),
             ).strip()
-            from sglang_omni.serve.timeline_prompt_debug import install_timeline_prompt_debug
+            interval = os.environ.get("SGLANG_OMNI_TIMELINE_INFERENCE_INTERVAL_MS")
             app = create_timeline_detection_app(
                 lambda start: SglangClientTimelineDetectionModel(
                     client,
                     start,
                     model_version=model_version,
                     serving_model_id=model_name or pipeline_config.name,
-                    inference_interval_ms=int(
-                        os.environ.get(
-                            "SGLANG_OMNI_TIMELINE_INFERENCE_INTERVAL_MS", "3000"
-                        )
-                    ),
+                    inference_interval_ms=int(interval) if interval is not None else None,
                     window_ms=int(
                         os.environ.get("SGLANG_OMNI_TIMELINE_WINDOW_MS", "10000")
                     ),
@@ -709,9 +714,6 @@ async def _run_server(
                 ),
                 token=token,
             )
-            install_timeline_prompt_debug(app, client=client, profile=None,
-                bundle=None, model_id=model_name or pipeline_config.name,
-                model_version=model_version, token=token)
         elif service_role == "action-decision":
             from sglang_omni.serve.action_decision.service import (
                 ActionDecisionConfig,
@@ -758,16 +760,7 @@ async def _run_server(
                     )
                 ),
             )
-            app = create_action_decision_app(
-                client,
-                config=action_config,
-                performance_token=(
-                    os.environ.get(
-                        "SGLANG_OMNI_PERFORMANCE_CONTROL_TOKEN", ""
-                    ).strip()
-                    or action_config.token
-                ),
-            )
+            app = create_action_decision_app(client, config=action_config)
             if os.environ.get(
                 "SGLANG_OMNI_ACTION_VERIFY_TOKENIZER", "1"
             ).strip().lower() not in {"0", "false", "off", "no"}:
@@ -796,7 +789,7 @@ async def _run_server(
                     "[ACTION_WARMUP] disabled by SGLANG_OMNI_ACTION_WARMUP"
                 )
             app.state.action_decision_warmup = action_warmup
-        elif service_role == "openai":
+        elif openai_api_role:
             warmup_enabled = os.environ.get(
                 "SGLANG_OMNI_ACTION_WARMUP", "1"
             ).strip().lower() not in {"0", "false", "off", "no"}
@@ -856,6 +849,7 @@ async def _run_server(
                 architectures=[pipeline_config.architecture],
                 global_action_catalog=global_action_catalog,
                 global_action_prewarm=global_action_prewarm,
+                enable_legacy_action_endpoints=service_role == "openai",
             )
         emit_structured_log(
             "lifecycle",

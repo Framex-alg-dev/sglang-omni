@@ -61,7 +61,7 @@ class DirectE50Profile:
         prompt_version_override: str | None = None,
     ) -> DirectE50Profile | None:
         protocol = os.environ.get(
-            "SGLANG_OMNI_TIMELINE_MODEL_PROTOCOL", "v25-alias"
+            "SGLANG_OMNI_TIMELINE_MODEL_PROTOCOL", EVENT1115_PROTOCOL
         ).strip()
         if protocol == "v25-alias" and prompt_snapshot is not None:
             raise ValueError("Agent timeline prompt requires direct-1115-v1")

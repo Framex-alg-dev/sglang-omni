@@ -267,6 +267,7 @@ def create_app(
     global_action_catalog: GlobalActionCatalog | None = None,
     global_action_prewarm: GlobalActionCatalogPrewarmStatus | None = None,
     enable_resource_monitor: bool = True,
+    enable_legacy_action_endpoints: bool = True,
 ) -> FastAPI:
     """Create a FastAPI application with OpenAI-compatible endpoints.
 
@@ -343,8 +344,9 @@ def create_app(
     _register_admin(app, resolved_key)
     _register_chat_completions(app)
     _register_chat_completions_realtime(app)
-    _register_action_scores(app)
-    register_performance_control(app)
+    if enable_legacy_action_endpoints:
+        _register_action_scores(app)
+        register_performance_control(app)
     _register_voices(app)
     _register_generate(app)
     _register_speech(app)

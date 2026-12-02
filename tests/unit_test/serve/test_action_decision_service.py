@@ -692,11 +692,12 @@ def test_shared_decisions_observe_one_cleanup_outcome(cleanup_failed: bool, late
     asyncio.run(run())
 
 
-def test_recall_websocket_replaces_the_old_decision_endpoint() -> None:
+def test_recall_websocket_replaces_the_old_decision_endpoints() -> None:
     client = _FakeClient()
     app = create_action_decision_app(client, config=_config())
     http = TestClient(app)
     headers = {"Authorization": "Bearer secret"}
+    assert http.post("/v1/action-decision", headers=headers, json={}).status_code == 404
     with pytest.raises(WebSocketDisconnect):
         with http.websocket_connect("/v1/action-decision/realtime", headers=headers):
             pytest.fail("the old WebSocket accepted a connection")
@@ -732,19 +733,13 @@ def test_recall_websocket_replaces_the_old_decision_endpoint() -> None:
     assert client.requests[0][0] == "business-r1"
 
 
-def test_action_service_mounts_authenticated_performance_control() -> None:
-    app = create_action_decision_app(
-        _FakeClient(),
-        config=_config(),
-        performance_token="performance-secret",
-    )
-
-    assert "/v1/performance-control" in app.openapi()["paths"]
-    with TestClient(app).websocket_connect(
-        "/v1/performance-control/realtime",
-        headers={"Authorization": "Bearer performance-secret"},
-    ):
-        pass
+def test_action_service_does_not_mount_performance_control(monkeypatch) -> None:
+    monkeypatch.setenv("SGLANG_OMNI_PERFORMANCE_CONTROL_TOKEN", "performance-secret")
+    app = create_action_decision_app(_FakeClient(), config=_config())
+    paths = {route.path for route in app.routes}
+    assert "/v1/action-recall" in paths
+    assert "/v1/performance-control" not in paths
+    assert "/v1/performance-control/realtime" not in paths
 
 
 def test_sampling_params_carry_server_side_constraints() -> None:
@@ -1024,6 +1019,7 @@ def test_action_model_binding_drift_is_logged_without_blocking(monkeypatch) -> N
     snapshot["binding"]["model_id"] = "knowledge-logical-action"
     snapshot["binding"]["model_version"] = "knowledge-release"
     payload = {
+        "mode": "decision",
         "request_id": "business-r1",
         "session_id": "s1",
         "turn_id": "t1",
@@ -1034,14 +1030,19 @@ def test_action_model_binding_drift_is_logged_without_blocking(monkeypatch) -> N
     }
 
     app = create_action_decision_app(_FakeClient(), config=_config())
-    with TestClient(app) as client:
-        response = client.post(
-            "/v1/action-decision",
-            json=payload,
-            headers={"Authorization": "Bearer secret"},
-        )
+    with TestClient(app).websocket_connect(
+        "/v1/action-recall", headers={"Authorization": "Bearer secret"},
+    ) as socket:
+        socket.send_json({
+            "type": "request.start",
+            "contract_version": 2,
+            "request_id": "binding-drift",
+            "payload": payload,
+        })
+        assert socket.receive_json()["type"] == "request.ready"
+        socket.send_json({"type": "request.commit", "request_id": "binding-drift"})
+        assert socket.receive_json()["type"] == "response.completed"
 
-    assert response.status_code == 200, response.text
     drift = next(fields for _, event, fields in events if event == "prompt.binding.drift")
     assert drift["bound_model_id"] == "knowledge-logical-action"
     assert drift["serving_model_id"] == "action-model"
