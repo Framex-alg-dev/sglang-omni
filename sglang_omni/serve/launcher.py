@@ -482,6 +482,31 @@ async def _run_server(
             f"SGLANG_OMNI_MODEL_VERSION is required for the {service_role} "
             "service role"
         )
+    if service_role == "timeline-detection":
+        from sglang_omni.serve.timeline_detection.client_model import (
+            SglangClientTimelineDetectionModel,
+            resolve_timeline_interval_ms,
+        )
+        from sglang_omni.serve.timeline_detection.event1115 import EVENT1115_PROTOCOL
+
+        protocol_env = "SGLANG_OMNI_TIMELINE_MODEL_PROTOCOL"
+        protocol = os.environ.get(protocol_env, EVENT1115_PROTOCOL).strip()
+        if protocol != EVENT1115_PROTOCOL:
+            raise ValueError(f"{protocol_env} must be {EVENT1115_PROTOCOL} for Timeline v3")
+        interval = os.environ.get("SGLANG_OMNI_TIMELINE_INFERENCE_INTERVAL_MS")
+        timeline_window_ms = int(os.environ.get("SGLANG_OMNI_TIMELINE_WINDOW_MS", "10000"))
+        timeline_interval_ms = resolve_timeline_interval_ms(
+            protocol, int(interval) if interval is not None else None, timeline_window_ms
+        )
+        timeline_max_window_bytes = int(
+            os.environ.get("SGLANG_OMNI_TIMELINE_MAX_WINDOW_BYTES", str(32 * 1024 * 1024))
+        )
+        if timeline_max_window_bytes <= 0:
+            raise ValueError("SGLANG_OMNI_TIMELINE_MAX_WINDOW_BYTES must be positive")
+        # The preprocessing subprocess uses the protocol to preserve the
+        # already sampled 1115 frames.
+        os.environ[protocol_env] = protocol
+
     if service_role in {"task-classification", "timeline-detection"}:
         release = validate_model_release_from_env(
             service_role=service_role,
@@ -516,14 +541,6 @@ async def _run_server(
             len(global_action_catalog.categories),
             global_action_catalog.candidate_count,
         )
-
-    if service_role == "timeline-detection":
-        from sglang_omni.serve.timeline_detection.event1115 import EVENT1115_PROTOCOL
-
-        # The preprocessing subprocess uses this setting to keep all frames
-        # in the already sampled 1115 video window.
-        protocol_env = "SGLANG_OMNI_TIMELINE_MODEL_PROTOCOL"
-        os.environ[protocol_env] = os.environ.get(protocol_env, EVENT1115_PROTOCOL).strip()
 
     # Keep the production startup order: validate its authoritative catalog,
     # then check the port immediately before allocating model resources.
@@ -680,9 +697,6 @@ async def _run_server(
                 brain_app=brain_app,
             )
         elif service_role == "timeline-detection":
-            from sglang_omni.serve.timeline_detection.client_model import (
-                SglangClientTimelineDetectionModel,
-            )
             from sglang_omni.serve.timeline_detection.service import (
                 create_timeline_detection_app,
             )
@@ -694,23 +708,15 @@ async def _run_server(
                 "SGLANG_OMNI_TIMELINE_MODEL_VERSION",
                 os.environ.get("SGLANG_OMNI_MODEL_VERSION", ""),
             ).strip()
-            interval = os.environ.get("SGLANG_OMNI_TIMELINE_INFERENCE_INTERVAL_MS")
             app = create_timeline_detection_app(
                 lambda start: SglangClientTimelineDetectionModel(
                     client,
                     start,
                     model_version=model_version,
                     serving_model_id=model_name or pipeline_config.name,
-                    inference_interval_ms=int(interval) if interval is not None else None,
-                    window_ms=int(
-                        os.environ.get("SGLANG_OMNI_TIMELINE_WINDOW_MS", "10000")
-                    ),
-                    max_window_bytes=int(
-                        os.environ.get(
-                            "SGLANG_OMNI_TIMELINE_MAX_WINDOW_BYTES",
-                            str(32 * 1024 * 1024),
-                        )
-                    ),
+                    inference_interval_ms=timeline_interval_ms,
+                    window_ms=timeline_window_ms,
+                    max_window_bytes=timeline_max_window_bytes,
                 ),
                 token=token,
             )
