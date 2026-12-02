@@ -105,16 +105,36 @@ sudo ./start.py check
 
 ### 新机器部署
 
-1. 准备 Linux Docker、NVIDIA 容器运行时、下方固定镜像以及匹配的依赖目录。staging 依赖来源为 8 号机 `/data/nvme1/omni-42110-20261126/deps`。按目录快照分发至目标机，容器内只读挂载为 `/deps`。已验收拓扑为 Action、Timeline、Reply 各独占一张 RTX PRO 5000 Blackwell 72 GB，Task Brain 在 staging 另外占一张卡。用 `nvidia-smi -L` 获取目标机的 GPU UUID。
+1. 准备 Linux Docker、NVIDIA 容器运行时、下方离线镜像包以及匹配的依赖目录。staging 依赖来源为 8 号机 `/data/nvme1/omni-42110-20261126/deps`。按目录快照分发至目标机，容器内只读挂载为 `/deps`。已验收拓扑为 Action、Timeline、Reply 各独占一张 RTX PRO 5000 Blackwell 72 GB，Task Brain 在 staging 另外占一张卡。用 `nvidia-smi -L` 获取目标机的 GPU UUID。
 2. 从仓库导出程序发布快照。`REVISION` 指向包含 `reply` 角色的交接提交。目标 `RUNTIME` 使用新目录。候选使用独立容器名、端口、缓存和日志目录。页面末尾的历史隔离验收使用 `3a3ca25e` 和当时的 `openai` 角色。
 3. 准备与权重对应的运行 YAML、Timeline 的发布清单和提示词文件、Action 的候选目录和映射。运行配置及这些资产的来源见下表。Agent 请求用的 Knowledge 快照按前文准备。新的私有 env 由部署注入，权限设为 `0600`。
+
+在持有验收镜像的发布节点生成交付包，随后通过内部制品分发渠道交付归档和校验文件。
+
+```bash
+set -euo pipefail
+IMAGE=sha256:fe9196e5960d4f851c02aa7371378dae44a91a123c91935887a72284711645ad
+cd "${IMAGE_BUNDLE_DIR:?镜像包输出目录}"
+test "$(docker image inspect --format '{{.Id}}' "$IMAGE")" = "$IMAGE"
+docker image save "$IMAGE" | gzip -1 > omni-staging-image.tar.gz
+sha256sum omni-staging-image.tar.gz > omni-staging-image.tar.gz.sha256
+```
+
+在目标机先核对归档摘要，导入后核对本地镜像 ID。其余启动命令沿用同一个 `IMAGE`。
 
 ```bash
 # 从仓库根目录执行，先设置 RUNTIME 为新的绝对目录。
 set -euo pipefail
-IMAGE=lmsysorg/sglang@sha256:fe9196e5960d4f851c02aa7371378dae44a91a123c91935887a72284711645ad
+IMAGE=sha256:fe9196e5960d4f851c02aa7371378dae44a91a123c91935887a72284711645ad
 : "${REVISION:?包含交接配置的 Git 提交}" "${RUNTIME:?目标运行时目录}"
-docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE"
+(
+  cd "${IMAGE_BUNDLE_DIR:?收到的镜像包目录}"
+  sha256sum -c omni-staging-image.tar.gz.sha256
+  if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    docker image load -i omni-staging-image.tar.gz
+  fi
+)
+test "$(docker image inspect --format '{{.Id}}' "$IMAGE")" = "$IMAGE"
 mkdir -p "$(dirname "$RUNTIME")"
 mkdir "$RUNTIME"
 git archive "$REVISION" sglang_omni sglang_omni_router framex_event_policy deploy pyproject.toml |
@@ -163,7 +183,7 @@ Reply 的 `32` 随 2026-09-20 拆分 Reply Worker 引入，原注释说明当时
 | `SGLANG_OMNI_TASK_BRAIN_MAX_CONCURRENCY` | `2`，同时执行上限 | 沿用默认值 |
 | `SGLANG_OMNI_TASK_BRAIN_MAX_WAITING` | `32`，等待队列上限 | 沿用默认值 |
 
-以上默认值取自各服务启动入口。Timeline 的 `direct-1115-v1` 使用 500 ms 推理间隔和 10000 ms 历史窗口。 [GPU Worker 启动器](../../sglang_omni/serve/launcher.py) · [Gateway 启动器](../../sglang_omni/serve/inference_gateway/__main__.py)
+以上默认值取自各服务启动入口。Timeline v3 在分配 GPU 前检查 `direct-1115-v1`、500 ms 推理间隔和 10000 ms 历史窗口，并核对模型发布清单和权重。用 GPU4 系统服务部署时，从新版示例成套复制 env 和 YAML，使用实际 1115 权重及与其路径一致的清单。 [GPU Worker 启动器](../../sglang_omni/serve/launcher.py) · [GPU4 env 示例](../../deploy/gpu4-timeline.env.example) · [GPU4 YAML 示例](../../deploy/config_gpu4_timeline.example.yaml)
 
 GPU Worker 用下面的 Docker 启动模板。`MODEL_YAML` 填候选机器上的 YAML 文件，`MODEL_CONFIG` 填上表的容器内路径。`ROLE_MOUNTS` 包含 YAML 及该角色的专用资产挂载。启用归档的 Worker 追加可写的 `/model-io` 挂载，并设置 `SGLANG_OMNI_MODEL_IO_ROOT=/model-io`。先创建需要写入的宿主机目录，再执行命令。
 
@@ -256,10 +276,10 @@ docker run -d --name "$ROUTER_CONTAINER" --network host --env-file "$ROUTER_ENV"
   --host "$BIND_HOST" --port "$ROUTER_PORT" --brain-url "$REPLY_HTTP_URL"
 ```
 
-下列配置写入 `GATEWAY_ENV`。候选按实际监听和上游地址替换。文件还需注入 `SGLANG_OMNI_TASK_CLASSIFICATION_TOKEN`、`SGLANG_OMNI_TASK_BRAIN_TOKEN` 和 `SGLANG_OMNI_ACTION_DECISION_TOKEN`。Task Brain 使用回环时 Gateway 需与它共用宿主机网络。复用旧部署的私有 env 时，移除 `SGLANG_OMNI_GATEWAY_PERFORMANCE_URL`，并让 Action Worker、Gateway 都省略 `SGLANG_OMNI_PERFORMANCE_CONTROL_TOKEN`。Action 的双路 Recall 继续使用动作服务凭据。
+下列配置写入 `GATEWAY_ENV`。把监听地址换成 Gateway 所在节点的实际私网地址，同机 Agent 可用 `127.0.0.1`。Gateway 会话入口依赖网络隔离，部署时通过安全组或防火墙仅放行 Agent 节点。文件还需注入 `SGLANG_OMNI_TASK_CLASSIFICATION_TOKEN`、`SGLANG_OMNI_TASK_BRAIN_TOKEN` 和 `SGLANG_OMNI_ACTION_DECISION_TOKEN`。Task Brain 使用回环时 Gateway 需与它共用宿主机网络。复用旧部署的私有 env 时，移除 `SGLANG_OMNI_GATEWAY_PERFORMANCE_URL`，并让 Action Worker、Gateway 都省略 `SGLANG_OMNI_PERFORMANCE_CONTROL_TOKEN`。Action 的双路 Recall 继续使用动作服务凭据。
 
 ```dotenv
-SGLANG_OMNI_GATEWAY_HOST=0.0.0.0
+SGLANG_OMNI_GATEWAY_HOST=10.199.0.9
 SGLANG_OMNI_GATEWAY_PORT=18213
 SGLANG_OMNI_GATEWAY_CLASSIFIER_URL=ws://10.199.0.9:18216/v1/task-classification/realtime
 SGLANG_OMNI_GATEWAY_REPLY_URL=ws://10.199.0.9:18205/v1/chat/completions/realtime

@@ -1,5 +1,9 @@
 # Partial30 checkpoint-1750 FP8: main-repository integration
 
+This page records the historical Partial30 setup. The current Timeline v3
+launcher requires `direct-1115-v1`. Use [the current deployment guide](../docs/operations/staging_omni_handoff.md)
+for new services. The Partial30 adapters remain available for replay and tests.
+
 This is an opt-in GPU4 timeline profile. Adding these files does not switch or
 restart the running service, and does not replace its weights. Event confirmation,
 frequency control and downstream admission are owned by D_video_call.

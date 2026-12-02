@@ -152,9 +152,22 @@ def test_bearer_uses_internal_token_when_action_token_is_unset(monkeypatch) -> N
     ) == "Bearer internal-token"
 
 
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        (None, "127.0.0.1"),
+        ("localhost", "127.0.0.1"),
+        ("10.199.0.15", "10.199.0.15"),
+        ("fd12::1", "fd12::1"),
+    ],
+)
 def test_gateway_main_preserves_logging_and_ignores_old_performance_env(
-    monkeypatch,
+    monkeypatch, host, expected,
 ) -> None:
+    if host is None:
+        monkeypatch.delenv("SGLANG_OMNI_GATEWAY_HOST", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_OMNI_GATEWAY_HOST", host)
     observed = {}
     performance_url = "ws://legacy/v1/performance-control/realtime"
     monkeypatch.setenv("SGLANG_OMNI_GATEWAY_PERFORMANCE_URL", performance_url)
@@ -171,9 +184,17 @@ def test_gateway_main_preserves_logging_and_ignores_old_performance_env(
     gateway_main.main()
 
     assert observed["log_config"] is None
+    assert observed["host"] == expected
     with TestClient(observed["app"]) as client:
         stages = client.get("/ready").json()["stages"]
         assert stages == dict.fromkeys(_config().stages, True)
+
+
+@pytest.mark.parametrize("host", ["", "0.0.0.0", "::", "8.8.8.8", "example.invalid"])
+def test_gateway_rejects_bind_outside_private_networks(monkeypatch, host) -> None:
+    monkeypatch.setenv("SGLANG_OMNI_GATEWAY_HOST", host)
+    with pytest.raises(ValueError, match="must be a private or loopback IP address"):
+        gateway_main.main()
 
 
 def test_gateway_rejects_disabled_performance_without_interrupting_reply(monkeypatch) -> None:

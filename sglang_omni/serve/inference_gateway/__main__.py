@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from ipaddress import ip_address, ip_network
 
 import uvicorn
 
@@ -14,6 +15,26 @@ from sglang_omni.utils.framex_service_logs import (
     emit_service_event,
 )
 
+_PRIVATE_NETWORKS = tuple(
+    ip_network(cidr)
+    for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+)
+
+
+def _bind_host() -> str:
+    host = os.environ.get("SGLANG_OMNI_GATEWAY_HOST", "127.0.0.1").strip()
+    if host.lower() == "localhost":
+        return "127.0.0.1"
+    message = "SGLANG_OMNI_GATEWAY_HOST must be a private or loopback IP address"
+    try:
+        address = ip_address(host)
+    except ValueError as exc:
+        raise ValueError(message) from exc
+    if not address.is_loopback and not any(
+        address in network for network in _PRIVATE_NETWORKS
+    ):
+        raise ValueError(message)
+    return host
 
 def _bearer(name: str, *, fallback: str | None = None) -> str:
     value = os.environ.get(name, "").strip()
@@ -35,6 +56,7 @@ def _boolean(name: str, default: bool) -> bool:
 
 
 def main() -> None:
+    host = _bind_host()
     configure_service_logging("omni-reply-worker")
     emit_service_event(
         "omni-reply-worker",
@@ -137,7 +159,7 @@ def main() -> None:
     )
     uvicorn.run(
         app,
-        host=os.environ.get("SGLANG_OMNI_GATEWAY_HOST", "127.0.0.1"),
+        host=host,
         port=int(os.environ.get("SGLANG_OMNI_GATEWAY_PORT", "18003")),
         log_level=os.environ.get("SGLANG_OMNI_GATEWAY_LOG_LEVEL", "info"),
         log_config=None,
