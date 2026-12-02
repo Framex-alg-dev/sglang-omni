@@ -375,3 +375,11 @@ TTS 回归使用模拟上游，确认默认和非默认说话指令均作为 `in
 在 15 号机备用端口省略 `SGLANG_OMNI_TIMELINE_MODEL_PROTOCOL` 和 `SGLANG_OMNI_TIMELINE_INFERENCE_INTERVAL_MS`。真实 1115 权重通过 v3 握手，回执中的提示词发布 ID 和摘要一致。音视频样例收到 48 个媒体确认，仅视频样例收到 24 个媒体确认，两次都返回对应类型的 `window.result`。OpenAPI 中未挂载 Partial30 调试入口。
 
 Action 的旧 HTTP `/v1/action-decision` 返回 404。R14 Action 和 Reply 预热就绪。带图 Body 取消后 Expression 完成，两路音频 Recall 均完成，六组双路取消分别收到两条清理回执。
+
+#### 离线镜像与启动校验复测
+
+在 15 号机用验收镜像生成离线归档。归档通过 SHA-256 校验，在空 OCI 镜像库导入成功。按本页执行 Docker 导入，镜像 ID 与预期一致。候选代码从新目录导出，用本页启动命令拉起 Reply、Action、Timeline、Router 和 Gateway。
+
+Gateway 只监听隔离私网地址 `10.255.77.1:19213`，回环地址的同端口无法连接。Timeline 按新版示例的 1115 配置通过 v3 握手，音视频和仅视频均产出检测窗口。单独用旧的 3000 ms 配置启动时，进程在 GPU 流水线启动前退出。
+
+Reply 中英文预热和 R14 Action 预热均就绪。Router v7 和 Gateway 流式回复通过，带图 Body 取消后 Expression 正常完成，双路音频 Recall 及取消回执通过。Gateway 收到非默认 TTS 指令后将其发往隔离模拟上游的 `instruct`，并返回 PCM。Task Brain 的专用权重、真实 TTS 合成和浏览器播放仍按切流验收项核对。
