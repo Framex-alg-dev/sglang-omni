@@ -20,6 +20,7 @@ T = TypeVar("T")
 
 
 ACTION_RECALL_DECISION_MODE = "decision"
+REPLY_FAILURE_LOGGED_CLOSE_REASON = "reply_inference_failed"
 
 
 CONFIRMED_STREAM_CANCEL = "confirmed_stream_cancel"

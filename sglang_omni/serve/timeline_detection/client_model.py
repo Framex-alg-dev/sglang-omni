@@ -580,6 +580,14 @@ class SglangClientTimelineDetectionModel:
                     log_context,
                     operation_id=model_operation_id,
                     logger_name=__name__,
+                    summary_fields={
+                        "model_id": self.model_id,
+                        "model_version": self.model_version,
+                        "prompt_release_id": archive_context["release_id"],
+                        "window_id": archive_context["window_id"],
+                        "attempt": attempt + 1,
+                        "input_prepare_ms": round(input_build_ms, 3),
+                    },
                 ):
                     result = await self._client.completion(
                         request,

@@ -820,10 +820,13 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
     """Receive one multimodal completion through binary-media WebSocket frames."""
 
     from sglang_omni.serve.streaming_request import (
+        REPLY_FAILURE_LOGGED_CLOSE_REASON,
         inject_openai_media,
         receive_streamed_request,
         run_until_websocket_disconnect,
     )
+
+    serving_model_version = os.environ.get("SGLANG_OMNI_MODEL_VERSION")
 
     @app.websocket("/v1/chat/completions/realtime")
     async def chat_completions_realtime(websocket: WebSocket) -> None:
@@ -888,6 +891,7 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                 media=[item.header() for item in streamed.media],
             )
             gen_req = _build_chat_generate_request(req)
+            input_prepare_ms = round((time.perf_counter() - input_prepare_started) * 1000.0, 3)
             model_input = _log_full_chat_model_input(
                 request_id=request_id,
                 request=gen_req,
@@ -896,9 +900,7 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                 root_session_id=root_session_id,
                 agent_session_id=agent_session_id,
                 turn_id=turn_id,
-                input_prepare_ms=round(
-                    (time.perf_counter() - input_prepare_started) * 1000.0, 3
-                ),
+                input_prepare_ms=input_prepare_ms,
             )
             if model_input is not None:
                 await websocket.send_json(
@@ -922,7 +924,7 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                 agent_session_id=agent_session_id,
                 turn_id=turn_id,
                 model_id=model,
-                model_version=gen_req.metadata.get("model_version"),
+                model_version=gen_req.metadata.get("model_version") or serving_model_version,
             )
             model_started = time.perf_counter()
             archive_started = time.time()
@@ -934,14 +936,14 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                 "turn_id": turn_id,
                 "operation_id": logged_operation_id,
                 "model_id": model,
-                "model_version": gen_req.metadata.get("model_version"),
+                "model_version": gen_req.metadata.get("model_version") or serving_model_version,
                 "release_id": gen_req.metadata.get("release_id"),
                 "prompt_snapshot_sha256": gen_req.metadata.get(
                     "prompt_snapshot_sha256"
                 ),
             }
             try:
-                archived_output = await run_until_websocket_disconnect(
+                archived_output, first_text_sent_ms = await run_until_websocket_disconnect(
                     websocket,
                     _send_chat_websocket_response(
                         websocket=websocket,
@@ -954,6 +956,7 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                         created=created,
                         model=model,
                         audio_format=audio_format,
+                        model_started=model_started,
                     ),
                     abort=lambda: client.abort(request_id),
                 )
@@ -1038,6 +1041,7 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                     ),
                 )
                 raise
+            model_stream_and_send_ms = round((time.perf_counter() - model_started) * 1000.0, 3)
             get_model_io_recorder("reply").record(
                 stage="reply",
                 input_value=gen_req,
@@ -1046,7 +1050,6 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                 status="success",
                 started_at=archive_started,
             )
-            model_inference_ms = (time.perf_counter() - model_started) * 1000.0
             emit_model_trace(
                 "reply",
                 "model.response.received",
@@ -1059,8 +1062,7 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                 turn_id=turn_id,
                 status="success",
                 model_output=archived_output,
-                model_inference_ms=round(model_inference_ms, 3),
-                model_stream_and_send_ms=round(model_inference_ms, 3),
+                model_stream_and_send_ms=model_stream_and_send_ms,
             )
             emit_model_trace(
                 "reply",
@@ -1073,8 +1075,7 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                 agent_session_id=agent_session_id,
                 turn_id=turn_id,
                 reply_output=archived_output,
-                model_inference_ms=round(model_inference_ms, 3),
-                model_stream_and_send_ms=round(model_inference_ms, 3),
+                model_stream_and_send_ms=model_stream_and_send_ms,
             )
             emit_model_trace(
                 "reply",
@@ -1096,40 +1097,48 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                 logger_name=__name__,
                 request_id=trace_request_id,
                 root_session_id=root_session_id,
+                agent_session_id=agent_session_id,
                 turn_id=turn_id,
                 operation="chat_completion_realtime",
                 operation_id=logged_operation_id,
                 status=200,
                 duration_ms=round((time.perf_counter() - started) * 1000, 3),
                 model_id=model,
+                model_version=archive_context["model_version"],
+                prompt_release_id=archive_context["release_id"],
+                input_prepare_ms=input_prepare_ms,
+                first_text_sent_ms=first_text_sent_ms,
+                model_stream_and_send_ms=model_stream_and_send_ms,
             )
         except WebSocketDisconnect:
             close_reason = "peer_disconnected"
             return
         except HTTPException as exc:
-            close_reason = "invalid_request"
+            server_error = exc.status_code >= 500
+            close_reason = "internal_error" if server_error else "invalid_request"
             emit_service_event(
                 "omni-reply-worker",
                 "inference.failed",
-                level=logging.WARNING,
+                level=logging.ERROR if server_error else logging.WARNING,
                 logger_name=__name__,
                 request_id=trace_request_id,
                 root_session_id=root_session_id,
                 turn_id=turn_id,
                 operation="chat_completion_realtime",
                 operation_id=logged_operation_id,
-                status=400,
+                status=exc.status_code if server_error else 400,
                 duration_ms=round((time.perf_counter() - started) * 1000, 3),
                 error_type=type(exc).__name__,
             )
-            await websocket.send_json(
-                {
-                    "type": "error",
-                    "request_id": outer_request_id,
-                    "code": "invalid_request",
-                    "detail": str(exc.detail),
-                }
-            )
+            error_response: dict[str, Any] = {
+                "type": "error",
+                "request_id": outer_request_id,
+                "code": "invalid_request",
+                "detail": str(exc.detail),
+            }
+            if server_error:
+                error_response["upstream_logged_failure"] = True
+            await websocket.send_json(error_response)
             await websocket.close(code=4400)
         except ValueError as exc:
             close_reason = "invalid_request"
@@ -1174,7 +1183,9 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
             )
             logger.exception("streamed chat completion failed")
             try:
-                await websocket.close(code=1011)
+                await websocket.close(
+                    code=1011, reason=REPLY_FAILURE_LOGGED_CLOSE_REASON,
+                )
             except RuntimeError:
                 pass
         finally:
@@ -1232,9 +1243,11 @@ async def _send_chat_websocket_response(
     created: int,
     model: str,
     audio_format: str,
-) -> dict[str, Any]:
+    model_started: float,
+) -> tuple[dict[str, Any], float | None]:
     if req.stream:
         archived_events: list[dict[str, Any]] = []
+        first_text_sent_ms = None
         async for event in _chat_stream(
             client,
             gen_req,
@@ -1257,6 +1270,11 @@ async def _send_chat_websocket_response(
                     "response": response_value,
                 }
             )
+            if first_text_sent_ms is None and any(
+                choice.get("delta", {}).get("content")
+                for choice in response_value.get("choices", ())
+            ):
+                first_text_sent_ms = round((time.perf_counter() - model_started) * 1000.0, 3)
         await websocket.send_json(
             {
                 "type": "response.completed",
@@ -1264,7 +1282,7 @@ async def _send_chat_websocket_response(
                 "response": {},
             }
         )
-        return {"stream": True, "events": archived_events}
+        return {"stream": True, "events": archived_events}, first_text_sent_ms
     response = await _chat_non_stream(
         client,
         gen_req,
@@ -1283,7 +1301,10 @@ async def _send_chat_websocket_response(
             "response": response_value,
         }
     )
-    return {"stream": False, "response": response_value}
+    first_text_sent_ms = None
+    if any(choice.get("message", {}).get("content") for choice in response_value.get("choices", ())):
+        first_text_sent_ms = round((time.perf_counter() - model_started) * 1000.0, 3)
+    return {"stream": False, "response": response_value}, first_text_sent_ms
 
 
 async def _chat_non_stream(

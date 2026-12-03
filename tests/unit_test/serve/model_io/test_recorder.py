@@ -1,9 +1,11 @@
 import base64
 import json
+import logging
 import threading
 import time
 from pathlib import Path
 
+from sglang_omni.serve.model_io import recorder as recorder_module
 from sglang_omni.serve.model_io.recorder import ModelIORecorder
 
 
@@ -103,6 +105,11 @@ def test_disabled_recorder_is_fail_open() -> None:
 
 
 def test_close_drains_a_full_queue_and_joins_writer(tmp_path, monkeypatch) -> None:
+    events = []
+    monkeypatch.setattr(
+        "sglang_omni.serve.model_io.recorder.emit_service_event",
+        lambda _, event, **fields: events.append((event, fields)),
+    )
     recorder = ModelIORecorder(tmp_path, queue_size=1)
     write_started = threading.Event()
     release_write = threading.Event()
@@ -124,6 +131,12 @@ def test_close_drains_a_full_queue_and_joins_writer(tmp_path, monkeypatch) -> No
         context={"session_id": "session", "turn_id": "turn"},
     )
 
+    for index in range(4):
+        assert not recorder.record(
+            stage="reply", input_value={}, output_value={},
+            context={"request_id": f"dropped-{index}", "turn_id": "turn"},
+        )
+    assert not events
     closer = threading.Thread(target=lambda: recorder.close(timeout=2))
     closer.start()
     release_write.set()
@@ -133,6 +146,58 @@ def test_close_drains_a_full_queue_and_joins_writer(tmp_path, monkeypatch) -> No
     assert recorder._thread is not None and not recorder._thread.is_alive()
     assert recorder._queue.empty()
     assert len(list(tmp_path.rglob("ready.json"))) == 2
+    drop, = [fields for event, fields in events if event == "artifact.archive.dropped"]
+    assert drop["reason"] == "queue_full"
+    assert drop["dropped_count"] == 4
+    assert drop["request_id"] == "dropped-0"
+    assert drop["level"] == logging.WARNING
+
+
+def test_local_byte_cap_reports_drops_when_closing(tmp_path, monkeypatch) -> None:
+    events = []
+    monkeypatch.setattr(
+        "sglang_omni.serve.model_io.recorder.emit_service_event",
+        lambda _, event, **fields: events.append((event, fields)),
+    )
+    (tmp_path / "existing").write_bytes(b"filled")
+    recorder = ModelIORecorder(tmp_path, queue_size=4, max_bytes=1)
+    try:
+        for _ in range(3):
+            assert recorder.record(
+                stage="event", input_value={}, output_value={},
+                context={"request_id": "invalid ID", "session_id": "valid-session"},
+            )
+    finally:
+        assert recorder.close()
+    drops = [fields for event, fields in events if event == "artifact.archive.dropped"]
+    assert sum(item["dropped_count"] for item in drops) == 3
+    assert {item["reason"] for item in drops} == {"local_byte_cap"}
+    assert all(item["request_id"] is None and item["root_session_id"] == "valid-session" for item in drops)
+
+
+def test_spool_usage_reuses_scan_below_cap_and_rechecks_near_cap(tmp_path, monkeypatch):
+    limit = 16 * 1024**3
+    scans = iter((limit // 2, limit, limit // 2))
+    monkeypatch.setattr(recorder_module, "_tree_bytes", lambda _: next(scans))
+    recorder = ModelIORecorder(None, max_bytes=limit)
+    recorder.root = tmp_path
+
+    assert not recorder._at_local_byte_cap()
+    assert not recorder._at_local_byte_cap()
+    recorder._spool_bytes = limit - 1024
+    assert recorder._at_local_byte_cap()
+    assert recorder._at_local_byte_cap()
+    recorder._usage_refresh_at = 0.0
+    assert not recorder._at_local_byte_cap()
+
+
+def test_spool_scan_excludes_symbolic_links(tmp_path):
+    direct = tmp_path / "archive"
+    direct.mkdir()
+    (direct / "ready.json").write_bytes(b"ready")
+    (tmp_path / "archive-link").symlink_to(direct, target_is_directory=True)
+    (tmp_path / "file-link").symlink_to(direct / "ready.json")
+    assert recorder_module._tree_bytes(tmp_path) == len(b"ready")
 
 
 def test_close_reports_timeout_without_losing_stop_request(tmp_path, monkeypatch) -> None:

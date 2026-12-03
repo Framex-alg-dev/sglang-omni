@@ -935,6 +935,7 @@ def test_action_batch_metadata_does_not_change_inference_or_idempotency(monkeypa
     from sglang_omni.serve.action_decision import service
 
     traces, lifecycle, archives = [], [], []
+    monkeypatch.setattr(service, "sample_cls_model_trace", lambda *_: False)
     monkeypatch.setattr(service, "emit_model_trace", lambda _, event, **fields: traces.append((event, fields)))
     monkeypatch.setattr(service, "emit_service_event", lambda _, event, **fields: lifecycle.append((event, fields)))
     monkeypatch.setattr(service, "get_model_io_recorder", lambda _: SimpleNamespace(
@@ -960,7 +961,7 @@ def test_action_batch_metadata_does_not_change_inference_or_idempotency(monkeypa
     expected = {
         "agent.request.received", "model.input.prepared", "model.request.started",
         "model.response.received", "action.resolved", "agent.response.sent",
-        "inference.started", "inference.completed",
+        "inference.completed",
     }
     assert {event for event, fields in traces + lifecycle
             if fields.get("action_batch_id") == "action_batch_http"} == expected
@@ -1015,6 +1016,7 @@ def test_action_model_binding_drift_is_logged_without_blocking(monkeypatch) -> N
         "emit_service_event",
         capture_event,
     )
+    monkeypatch.setattr(service, "_binding_warnings", service.OrderedDict())
     snapshot = _raw_action_snapshot()
     snapshot["binding"]["model_id"] = "knowledge-logical-action"
     snapshot["binding"]["model_version"] = "knowledge-release"
@@ -1030,19 +1032,25 @@ def test_action_model_binding_drift_is_logged_without_blocking(monkeypatch) -> N
     }
 
     app = create_action_decision_app(_FakeClient(), config=_config())
-    with TestClient(app).websocket_connect(
-        "/v1/action-recall", headers={"Authorization": "Bearer secret"},
-    ) as socket:
-        socket.send_json({
-            "type": "request.start",
-            "contract_version": 2,
-            "request_id": "binding-drift",
-            "payload": payload,
-        })
-        assert socket.receive_json()["type"] == "request.ready"
-        socket.send_json({"type": "request.commit", "request_id": "binding-drift"})
-        assert socket.receive_json()["type"] == "response.completed"
+    for index in range(4):
+        if index == 3:
+            monkeypatch.setattr(service, "_BINDING_WARNING_INTERVAL_SECONDS", 0)
+        request_id = f"binding-drift-{index}"
+        with TestClient(app).websocket_connect(
+            "/v1/action-recall", headers={"Authorization": "Bearer secret"},
+        ) as socket:
+            socket.send_json({
+                "type": "request.start",
+                "contract_version": 2,
+                "request_id": request_id,
+                "payload": payload,
+            })
+            assert socket.receive_json()["type"] == "request.ready"
+            socket.send_json({"type": "request.commit", "request_id": request_id})
+            assert socket.receive_json()["type"] == "response.completed"
 
-    drift = next(fields for _, event, fields in events if event == "prompt.binding.drift")
-    assert drift["bound_model_id"] == "knowledge-logical-action"
-    assert drift["serving_model_id"] == "action-model"
+    first, repeated = [fields for _, event, fields in events if event == "prompt.binding.drift"]
+    assert first["bound_model_id"] == "knowledge-logical-action"
+    assert first["serving_model_id"] == "action-model"
+    assert first["suppressed_since_last_report"] == 0
+    assert repeated["suppressed_since_last_report"] == 2

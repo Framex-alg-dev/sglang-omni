@@ -27,12 +27,14 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from sglang_omni.utils.framex_service_logs import emit_service_event
+from sglang_omni.utils.framex_service_logs import emit_service_event, valid_correlation_id
 
 logger = logging.getLogger(__name__)
 
 _DATA_URI = re.compile(r"^data:([^;,]+)?(?:;[^,]*)?;base64,(.*)$", re.DOTALL)
 _SAFE_COMPONENT = re.compile(r"[^A-Za-z0-9_.:-]+")
+_DROP_REPORT_INTERVAL_SECONDS = 60.0
+_USAGE_REFRESH_SECONDS = 5.0
 _SERVICE_BY_STAGE = {
     "event": "omni-event-worker",
     "router": "omni-reply-worker",
@@ -201,11 +203,15 @@ class ModelIORecorder:
     ) -> None:
         self.root = root
         self.max_bytes = max_bytes
+        self._spool_bytes: int | None = None
+        self._usage_refresh_at = 0.0
         self._queue: queue.Queue[_Record] = queue.Queue(maxsize=queue_size)
         self._thread: threading.Thread | None = None
         self._state_lock = threading.Lock()
         self._stop_requested = threading.Event()
         self._closed = False
+        self._archive_drops: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+        self._next_drop_report = 0.0
         if root is not None:
             root.mkdir(parents=True, exist_ok=True)
             self._thread = threading.Thread(
@@ -250,7 +256,7 @@ class ModelIORecorder:
                 self._queue.put_nowait(item)
                 return True
             except queue.Full:
-                self._emit(item, "artifact.archive.dropped", reason="queue_full")
+                self._count_archive_drop(item, "queue_full")
                 return False
             except Exception:
                 logger.exception("model I/O enqueue failed")
@@ -282,22 +288,96 @@ class ModelIORecorder:
                 item = self._queue.get(timeout=0.05)
             except queue.Empty:
                 if self._stop_requested.is_set():
+                    self._report_archive_drops(force=True)
                     return
+                self._report_archive_drops()
                 continue
             try:
                 self._write(item)
             except Exception as exc:
-                self._emit(
-                    item, "artifact.archive.failed", reason=type(exc).__name__
+                # A failed write can leave partial files in the shared spool.
+                self._spool_bytes = None
+                self._emit_archive_event(
+                    item.stage,
+                    item.context,
+                    "artifact.archive.failed",
+                    reason=type(exc).__name__,
                 )
                 logger.exception("model I/O local archive failed")
             finally:
                 self._queue.task_done()
+            self._report_archive_drops()
+
+    def _count_archive_drop(self, item: _Record, reason: str) -> None:
+        """Count a drop under the caller's state lock."""
+        key = (item.stage, reason)
+        previous = self._archive_drops.get(key)
+        if previous is None:
+            sample = {
+                field: item.context.get(field)
+                for field in (
+                    "request_id",
+                    "root_session_id",
+                    "session_id",
+                    "agent_session_id",
+                    "turn_id",
+                    "action_batch_id",
+                    "channel",
+                )
+            }
+            for field in (
+                "request_id", "root_session_id", "session_id", "agent_session_id", "turn_id"
+            ):
+                if not valid_correlation_id(sample[field]):
+                    sample[field] = None
+            self._archive_drops[key] = (1, sample)
+            return
+        count, sample = previous
+        self._archive_drops[key] = (count + 1, sample)
+
+    def _report_archive_drops(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now < self._next_drop_report:
+            return
+        with self._state_lock:
+            drops = self._archive_drops
+            if not drops:
+                return
+            self._archive_drops = {}
+        self._next_drop_report = now + _DROP_REPORT_INTERVAL_SECONDS
+        for (stage, reason), (count, sample) in drops.items():
+            self._emit_archive_event(
+                stage,
+                sample,
+                "artifact.archive.dropped",
+                level=logging.WARNING,
+                reason=reason,
+                dropped_count=count,
+            )
+
+    def _at_local_byte_cap(self) -> bool:
+        if self.max_bytes <= 0:
+            return False
+        assert self.root is not None
+        # Reconcile concurrent writers and uploader pruning periodically. Admitting
+        # writes near the shared cap still requires a fresh view of the spool.
+        margin = min(self.max_bytes, max(128 * 1024**2, self.max_bytes // 8))
+        used = self._spool_bytes
+        if (
+            used is None
+            or time.monotonic() >= self._usage_refresh_at
+            or self.max_bytes - margin <= used < self.max_bytes
+        ):
+            used = _tree_bytes(self.root)
+            self._spool_bytes = used
+            self._usage_refresh_at = time.monotonic() + _USAGE_REFRESH_SECONDS
+        return used >= self.max_bytes
 
     def _write(self, item: _Record) -> None:
         assert self.root is not None
-        if self.max_bytes > 0 and _tree_bytes(self.root) >= self.max_bytes:
-            self._emit(item, "artifact.archive.dropped", reason="local_byte_cap")
+        if self._at_local_byte_cap():
+            with self._state_lock:
+                self._count_archive_drop(item, "local_byte_cap")
             return
         context = item.context
         root_session_id = _component(
@@ -380,7 +460,7 @@ class ModelIORecorder:
         manifest_payload = _atomic_json(call_dir / "manifest.json", manifest)
         manifest_sha = hashlib.sha256(manifest_payload).hexdigest()
         total_bytes = sum(record["bytes"] for record in files) + len(manifest_payload)
-        _atomic_json(
+        ready_payload = _atomic_json(
             call_dir / "ready.json",
             {
                 "schema_version": "omni-model-io-ready.v1",
@@ -391,8 +471,11 @@ class ModelIORecorder:
                 "total_bytes": total_bytes,
             },
         )
-        self._emit(
-            item,
+        if self._spool_bytes is not None:
+            self._spool_bytes += total_bytes + len(ready_payload)
+        self._emit_archive_event(
+            item.stage,
+            item.context,
             "artifact.archive.persisted",
             artifact_id=item.invocation_id,
             manifest_sha256=manifest_sha,
@@ -400,21 +483,22 @@ class ModelIORecorder:
             total_bytes=total_bytes,
         )
 
-    def _emit(self, item: _Record, event: str, **fields: Any) -> None:
-        service = _SERVICE_BY_STAGE.get(item.stage, "omni-reply-worker")
+    def _emit_archive_event(
+        self, stage: str, context: dict[str, Any], event: str, **fields: Any
+    ) -> None:
+        service = _SERVICE_BY_STAGE.get(stage, "omni-reply-worker")
         try:
             emit_service_event(
                 service,
                 event,
                 logger_name=__name__,
-                request_id=item.context.get("request_id"),
-                root_session_id=item.context.get("root_session_id")
-                or item.context.get("session_id"),
-                agent_session_id=item.context.get("agent_session_id"),
-                turn_id=item.context.get("turn_id"),
-                stage=item.stage,
-                action_batch_id=item.context.get("action_batch_id"),
-                channel=item.context.get("channel") if item.context.get("action_batch_id") else None,
+                request_id=context.get("request_id"),
+                root_session_id=context.get("root_session_id") or context.get("session_id"),
+                agent_session_id=context.get("agent_session_id"),
+                turn_id=context.get("turn_id"),
+                stage=stage,
+                action_batch_id=context.get("action_batch_id"),
+                channel=context.get("channel") if context.get("action_batch_id") else None,
                 **fields,
             )
         except Exception:
@@ -423,10 +507,18 @@ class ModelIORecorder:
 
 def _tree_bytes(root: Path) -> int:
     total = 0
-    for path in root.rglob("*"):
+    pending: list[str | Path] = [root]
+    while pending:
         try:
-            if path.is_file() and not path.is_symlink():
-                total += path.stat().st_size
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except FileNotFoundError:
+                        continue
         except FileNotFoundError:
             continue
     return total
