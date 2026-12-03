@@ -1,45 +1,57 @@
-# Runtime Environment and Compatibility Matrix
+# 运行环境与兼容性
 
-This page is the source of truth for the environment used to install, validate,
-and operate SGLang-Omni. Model-specific GPU placement and memory requirements
-remain in the corresponding cookbook or example configuration.
+本页记录 staging 服务的部署位置，以及安装、验证和运行 SGLang-Omni 的环境要求。各模型的 GPU 放置、显存及启动参数见对应的模型指南和示例。发布顺序、权重及恢复命令见 [部署交接](staging_omni_handoff.md)。
 
-## Support levels
+## staging 服务所在机器
 
-- **Recommended**: the default environment for new installations.
-- **CI validated**: exercised by the repository's automated GPU or documentation
-  workflows.
-- **Documented**: supported by project metadata or an in-repository launch
-  profile, but not necessarily covered by the complete GPU CI suite.
-- **Unvalidated**: may work, but maintainers should not rely on it without a
-  model-specific smoke test.
+2026-12-03 核对。下表使用私网地址。Omni 部署在交接清单所称的 8 号机，主机名为 `VM-0-9-ubuntu`。Agent 和 Knowledge 在 `VM-50-14-ubuntu`。
 
-## System compatibility
+| 服务 | 宿主机私网 IP | 实际调用地址与说明 |
+| --- | --- | --- |
+| Agent | `10.0.50.14` | `10.0.50.14:42000`，负责会话、工具执行以及回复和动作交付 |
+| Knowledge | `10.0.50.14` | `http://10.0.50.14:42090`，Agent 从这里读取提示词发布 |
+| Gateway | `10.199.0.9` | `ws://10.199.0.9:18213/v1/inference-session`，Agent 的 Omni 会话入口 |
+| Router | `10.199.0.9` | `ws://10.199.0.9:18216/v1/task-classification/realtime`，Gateway 调用；模型推理走同机 Reply HTTP |
+| Reply | `10.199.0.9` | `ws://10.199.0.9:18205/v1/chat/completions/realtime`，Gateway 调用；Router 使用同端口的 `POST /v1/chat/completions` |
+| Action Recall | `10.199.0.9` | `ws://10.199.0.9:18249/v1/action-recall`，Agent 直连 |
+| Timeline Event | `10.199.0.9` | `ws://10.199.0.9:18218/v1/timeline`，Agent 直连 |
+| Task Brain | `10.199.0.9` | `ws://127.0.0.1:18247/brain/v1/chat/completions/realtime`，仅在这台 Omni 主机的回环地址监听，由同机 Gateway 调用 |
+| 外部 TTS | `10.199.0.5` | `http://10.199.0.5:60001/v1/tts/stream`，Gateway 的语音上游 |
+| Omni 模型 I/O COS 上传器 | `10.199.0.9` | 后台归档进程，无服务监听端口 |
 
-| Component | Compatibility | Status | Notes |
+这里的地址以运行进程和监听端口为准。Agent `42000` 从 `/home/fsd/stable-test/D_video_call` 启动，当前由启动环境注入 Gateway、Action、Timeline 地址。该目录的 `.env` 仍有旧地址，恢复时应使用原部署入口注入的配置。Omni 容器配置由 8 号机 `/data/nvme1/omni-42110-20261126/staging-startup/private/` 提供。 [Agent 接入与恢复](staging_omni_handoff.md#agent-接入配置) · [服务接口](staging_omni_interfaces.md)
+
+## 支持级别
+
+- **推荐**是新部署的首选环境。
+- **CI 已验证**表示仓库的自动化 GPU 或文档工作流已覆盖该环境。
+- **有文档**表示项目元数据或仓库启动配置支持该环境，完整 GPU CI 覆盖情况需另行确认。
+- **待验证**表示需要先用目标模型完成启动和推理冒烟，再用于发布。
+
+## 系统兼容性
+
+| 项目 | 兼容范围 | 状态 | 说明 |
 | --- | --- | --- | --- |
-| Operating system | Linux | Recommended | GPU serving depends on the NVIDIA Linux driver and CUDA-specific packages. |
-| CPU architecture | x86_64 | CI validated | Other architectures are not currently covered by GPU CI. |
-| Container runtime | Docker with NVIDIA Container Toolkit | Recommended | Use `--gpus all`, host IPC, and sufficient shared memory as shown in [Installation](../get_started/installation.md). |
-| Bare-metal installation | Linux with the CUDA toolchain and UCX 1.20.x | Documented | UCX must be built with CUDA and verbs support; reuse the flags in `docker/Dockerfile`. |
-| CPU-only or non-NVIDIA serving | Not supported | Unvalidated | The default dependency set contains CUDA 13-specific NIXL and Mooncake wheels. |
+| 操作系统 | Linux | 推荐 | GPU 推理依赖 Linux 版 NVIDIA 驱动和 CUDA 专用软件包。 |
+| CPU 架构 | x86_64 | CI 已验证 | GPU CI 当前覆盖 x86_64。 |
+| 容器运行时 | Docker 与 NVIDIA Container Toolkit | 推荐 | 通用安装示例使用 `--gpus all`、宿主机 IPC 和充足共享内存。staging 按部署表指定 GPU UUID。 [安装指南](../get_started/installation.md) |
+| 裸机安装 | Linux、CUDA 工具链和 UCX 1.20.x | 有文档 | UCX 构建需启用 CUDA 和 verbs，可复用 `docker/Dockerfile` 中的选项。 |
+| 纯 CPU 或非 NVIDIA 推理 | 当前默认依赖仅覆盖 NVIDIA CUDA | 不支持 | 默认依赖包含 CUDA 13 专用的 NIXL 和 Mooncake wheel。 |
 
-The repository does not currently pin an exact Linux distribution, Docker
-version, or NVIDIA Container Toolkit version. The recommended container is the
-most reliable way to inherit a compatible user-space stack.
+仓库目前未固定 Linux 发行版、Docker 或 NVIDIA Container Toolkit 的具体版本。使用推荐容器可以沿用已匹配的用户态依赖。
 
-## CUDA and communication stack
+## CUDA 与通信组件
 
-| Component | Required or validated value | Status | Maintenance rule |
+| 项目 | 要求或已验证值 | 状态 | 维护要求 |
 | --- | --- | --- | --- |
-| CUDA user-space stack | CUDA 13 / cu130 | Recommended | Keep aligned with the `nixl-cu13` and `mooncake-transfer-engine-cuda13` dependencies. |
-| NVIDIA driver | A Linux driver compatible with the installed CUDA 13 runtime | Required | A recorded H100 validation used driver `580.126.20`; this is validation evidence, not a repository-wide minimum-driver guarantee. |
-| PyTorch | `2.11.0` | Locked | Keep `torch`, `torchvision`, `torchaudio`, and `torchcodec` versions aligned. |
-| SGLang | `0.5.16` | Locked | `transformers`, `flash-attn-4`, and `kernels` are selected for this stack. |
-| UCX | `1.20.x`, built with CUDA and verbs | Required for UCX/RDMA paths | The Docker build currently tracks the `v1.20.x` ref. Pin a commit when producing a release image. |
-| NCCL | Supplied by the PyTorch/container CUDA stack | CI validated | Do not mix NCCL libraries from a different CUDA major version. |
+| CUDA 用户态环境 | CUDA 13 / cu130 | 推荐 | 与 `nixl-cu13`、`mooncake-transfer-engine-cuda13` 依赖保持一致。 |
+| NVIDIA 驱动 | 兼容已安装 CUDA 13 运行时的 Linux 驱动 | 必需 | H100 曾以 `580.126.20` 驱动完成验证。其他机型和版本按实际组合核验。 |
+| PyTorch | `2.11.0` | 已锁定 | `torch`、`torchvision`、`torchaudio`、`torchcodec` 版本需配套。 |
+| SGLang | `0.5.16` | 已锁定 | `transformers`、`flash-attn-4` 和 `kernels` 与此依赖组合配套。 |
+| UCX | `1.20.x`，启用 CUDA 和 verbs 编译 | UCX/RDMA 路径必需 | Docker 构建当前跟踪 `v1.20.x`。制作发布镜像时固定到具体提交。 |
+| NCCL | 由 PyTorch 或容器 CUDA 环境提供 | CI 已验证 | 使用同一 CUDA 主版本所配套的 NCCL 库。 |
 
-Check the effective environment before diagnosing runtime failures:
+排查运行时故障前，先核对实际环境。使用 UCX 数据通路或验证裸机安装时，再执行 `ucx_info -v`。
 
 ```bash
 nvidia-smi
@@ -47,44 +59,34 @@ python -c 'import torch; print(torch.__version__, torch.version.cuda, torch.cuda
 ucx_info -v
 ```
 
-`ucx_info` is only required when using a UCX-backed data path or validating a
-manual installation.
+## GPU 兼容性
 
-## GPU compatibility
+显存要求取决于模型、并发和部署拓扑。按目标模型的指南及 `examples/configs/` 或 `deploy/` 中的 YAML 核对卡数、显存和并行配置。
 
-GPU memory requirements are model- and topology-specific. A GPU listed here
-does not imply that every model fits on one device.
-
-| GPU family | Status | Current evidence and guidance |
+| GPU 系列 | 状态 | 验证记录与使用建议 |
 | --- | --- | --- |
-| NVIDIA H100 80 GB | CI validated | Used by the self-hosted GPU CI and multiple model benchmarks. Qwen3-Omni provides single-GPU FP8 profiles; larger models may require tensor parallelism. |
-| NVIDIA H200 141 GB | Documented and benchmark validated | H200-specific Qwen3-Omni and MPS profiles are included. Recheck memory fractions after changing model, concurrency, or sequence limits. |
-| NVIDIA H20 / H20-3e | Documented | Qwen3-Omni FP8/INT4 launch profiles are documented. Run model-specific startup and inference smoke tests before production use. |
-| Other NVIDIA CUDA GPUs | Unvalidated | They may work when the CUDA 13 stack and model memory requirements are satisfied, but no compatibility guarantee is maintained. |
-| AMD, Apple GPU, or CPU-only | Not supported for serving | The default runtime and relay dependency set is NVIDIA CUDA-specific. |
+| NVIDIA H100 80 GB | CI 已验证 | 用于自托管 GPU CI 和多个模型基准。Qwen3-Omni 有单卡 FP8 配置；更大的模型可能需要张量并行。 |
+| NVIDIA H200 141 GB | 有文档并通过基准验证 | 仓库包含 H200 专用的 Qwen3-Omni 和 MPS 配置。更换模型、并发或序列长度后核对显存比例。 |
+| NVIDIA H20 / H20-3e | 有文档 | 仓库记录了 Qwen3-Omni FP8、INT4 启动配置。上线前用实际模型验证启动和推理。 |
+| 其他 NVIDIA CUDA GPU | 按模型验证 | 比对 CUDA 版本和模型显存要求。staging 的 RTX PRO 5000 Blackwell 72 GB 部署记录见交接页。 [staging 部署交接](staging_omni_handoff.md#新机器部署) |
+| AMD、Apple GPU 或纯 CPU | 不支持当前推理环境 | 默认推理及中继依赖使用 NVIDIA CUDA。 |
 
-For exact placement and capacity, consult the selected model's cookbook and the
-YAML files under `examples/configs/` or `deploy/`.
+## Python 兼容性
 
-## Python compatibility
-
-| Python version | Status | Use |
+| Python 版本 | 状态 | 用途 |
 | --- | --- | --- |
-| 3.12 | Recommended | Used by the installation guide and documentation CI. |
-| 3.11 | CI validated | Used to build the reusable Omni GPU CI environment. |
-| 3.10 | Documented minimum | Allowed by project metadata, but not the primary full GPU-serving CI environment. |
-| 3.13 and newer | Unvalidated | Do not use for production until the CUDA wheels and a model smoke test pass. |
+| 3.12 | 推荐 | 安装指南和文档 CI 使用。 |
+| 3.11 | CI 已验证 | 用于构建可复用的 Omni GPU CI 环境。 |
+| 3.10 | 项目元数据允许的最低版本 | 完整 GPU 推理 CI 主要使用上面的版本。 |
+| 3.13 及以上 | 待验证 | 发布前使用对应 CUDA wheel 跑目标模型冒烟。 |
 
-The package metadata remains `requires-python = ">=3.10"`. Narrow that range if
-a future dependency stops supporting one of the versions above.
+包元数据当前保持 `requires-python = ">=3.10"`。依赖的兼容范围变化时，同步调整该声明。
 
-## Reproducible dependency installation
+## 可复现的依赖安装
 
-`pyproject.toml` declares direct dependencies and `uv.lock` records the resolved
-dependency graph and artifact hashes. The current lock was generated with
-`uv 0.12.5`.
+`pyproject.toml` 声明直接依赖，`uv.lock` 记录解析结果和制品摘要。当前锁文件由 `uv 0.12.5` 生成。
 
-For a new checkout, install exactly the locked environment:
+新检出仓库时按锁文件安装。
 
 ```bash
 uv venv .venv -p 3.12
@@ -92,33 +94,23 @@ source .venv/bin/activate
 uv sync --locked
 ```
 
-Install the optional Audar TTS dependencies only when needed:
+使用 Audar TTS 时安装对应的可选依赖。
 
 ```bash
 uv sync --locked --extra audar-tts
 ```
 
-When changing dependencies:
+调整依赖时先修改 `pyproject.toml`，再执行 `uv lock`，一起审查声明和锁文件。执行 `uv lock --check`，并跑相关导入检查、单测和 GPU 冒烟。确认 CUDA 兼容性后一起提交这两个文件。
 
-1. Edit `pyproject.toml`.
-2. Run `uv lock` and review both `pyproject.toml` and `uv.lock`.
-3. Run `uv lock --check` and the relevant import, unit, and GPU smoke tests.
-4. Commit the declaration and lock-file changes together.
+## 维护者验收记录
 
-Do not run an unconstrained upgrade merely to refresh the lock file. Dependency
-upgrades should be intentional and reviewed against the CUDA compatibility rows
-above.
+为新环境声明支持时，在 PR 或发布记录中写明以下内容。
 
-## Maintainer verification checklist
-
-Before declaring a new environment supported, record all of the following in
-the pull request or release notes:
-
-- Linux distribution and architecture
-- Python and `uv` versions
-- NVIDIA driver and CUDA runtime versions
-- GPU model and memory size
-- container image tag and digest, when applicable
-- model repository ID and immutable revision
-- launch configuration and topology
-- successful startup, health check, and one representative inference
+- Linux 发行版和架构
+- Python 与 `uv` 版本
+- NVIDIA 驱动和 CUDA 运行时版本
+- GPU 型号与显存
+- 容器镜像标签与摘要
+- 模型仓库 ID 与固定版本
+- 启动配置和调用拓扑
+- 启动、健康检查与代表性推理的结果
