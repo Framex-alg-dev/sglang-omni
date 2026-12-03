@@ -40,7 +40,7 @@ Router `18216` 通过 HTTP 调用 Reply `18205` 的权重。Gateway `18213` 转�
 
 ## Agent 接入配置
 
-以下是 staging 连接形态。新环境按实际主机和端口替换，在 Agent 当前部署目录的私有配置中维护。
+以下是 staging 连接形态。现有 Agent `42000` 在 `10.0.50.14` 上由 `stable-test-D.service` 启动。新环境按实际主机和端口替换，在 Agent 当前部署目录的私有配置中维护。 [staging Agent 启动入口](environment.md#staging-agent-的启动入口)
 
 ```dotenv
 CHARACTER_INFERENCE_GATEWAY_WS_URL=ws://10.199.0.9:18213/v1/inference-session
@@ -82,7 +82,7 @@ Reply 由 Agent 组装人设、规则和对话上下文，随 `messages` 下发�
 
 ## 部署和恢复
 
-15 号机已用真实权重验收 Action、Timeline、Reply、Router 和 Gateway 文本通路。新节点需要先取得下表的权重、匹配的 `/deps` 依赖快照、发布配置和私有凭据。完整 staging 接入还需要 Task Brain 的覆盖文件、语音上游以及 Agent 的端到端验收。
+Action、Timeline、Reply、Router 和 Gateway 文本通路曾在 15 号机的隔离端口用真实权重验收。新节点需要先取得下表的权重、匹配的 `/deps` 依赖快照、发布配置和私有凭据。完整 staging 接入还需要 Task Brain 的覆盖文件、语音上游以及 Agent 的端到端验收。
 
 ### 代码和配置版本
 

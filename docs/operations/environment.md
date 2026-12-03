@@ -4,7 +4,7 @@
 
 ## staging 服务所在机器
 
-2026-12-03 核对。下表使用私网地址。Omni 部署在交接清单所称的 8 号机，主机名为 `VM-0-9-ubuntu`。Agent 和 Knowledge 在 `VM-50-14-ubuntu`。
+2026-12-03 核对。下表使用私网地址。Omni 部署在交接清单所称的 8 号机，主机名为 `VM-0-9-ubuntu`。staging Agent 和 Knowledge 部署在 `VM-50-14-ubuntu`。交接文档提到的 15 号机用于独立端口的隔离验收。
 
 | 服务 | 宿主机私网 IP | 实际调用地址与说明 |
 | --- | --- | --- |
@@ -20,6 +20,21 @@
 | Omni 模型 I/O COS 上传器 | `10.199.0.9` | 后台归档进程，无服务监听端口 |
 
 这里的地址以运行进程和监听端口为准。Agent `42000` 从 `/home/fsd/stable-test/D_video_call` 启动，当前由启动环境注入 Gateway、Action、Timeline 地址。该目录的 `.env` 仍有旧地址，恢复时应使用原部署入口注入的配置。Omni 容器配置由 8 号机 `/data/nvme1/omni-42110-20261126/staging-startup/private/` 提供。 [Agent 接入与恢复](staging_omni_handoff.md#agent-接入配置) · [服务接口](staging_omni_interfaces.md)
+
+### staging Agent 的启动入口
+
+在 `10.0.50.14` 上使用系统级 systemd unit。Agent 对应 `stable-test-D.service`，进程目录为 `/home/fsd/stable-test/D_video_call`。Knowledge 对应 `stable-test-knowledge.service`，进程目录为 `/home/fsd/stable-test/knowledge-platform`。两份 unit 均在 `/etc/systemd/system/`，systemd 工作目录为 `/home/fsd/stable-test`。
+
+```bash
+systemctl status stable-test-knowledge.service stable-test-D.service --no-pager
+```
+
+恢复停止的服务时，先启动 Knowledge，再启动 Agent。Omni 容器另外从 `10.199.0.9` 上的运维入口恢复。 [Omni 容器恢复](staging_omni_handoff.md#8-号机原样恢复)
+
+```bash
+sudo systemctl start stable-test-knowledge.service
+sudo systemctl start stable-test-D.service
+```
 
 ## 支持级别
 
