@@ -222,6 +222,60 @@ async def test_gateway_classifies_cancel_by_origin(monkeypatch, agent_requested,
     assert dependency["cancel_reason"] == ("agent_requested" if agent_requested else "unknown")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ("session_close", "agent_cancel", "timeout", "upstream_close"))
+async def test_gateway_keeps_success_after_sending_stage_completion(monkeypatch, interruption):
+    sent = []
+    events = []
+    delivered = asyncio.Event()
+    completion = {"type": "stage.completed", "request_id": "operation-1", "response": {}}
+
+    async def send_json(message):
+        sent.append(message)
+
+    async def forward(*args):
+        await session.send(completion)
+        delivered.set()
+        if interruption == "upstream_close":
+            raise ConnectionError("upstream closed during cleanup")
+        await asyncio.Event().wait()
+
+    timeout = 0.05 if interruption == "timeout" else 10
+    session = gateway_module._Session(
+        SimpleNamespace(send_json=send_json), _config(request_timeout_seconds=timeout),
+    )
+    monkeypatch.setattr(session, "_forward_stage", forward)
+    monkeypatch.setattr(
+        gateway_module, "emit_service_event",
+        lambda *args, **fields: events.append((args, fields)),
+    )
+    task = asyncio.create_task(
+        session._run_stage_with_context("operation-1", "reply", {}, (), None)
+    )
+    session.tasks["operation-1"] = task
+    try:
+        await asyncio.wait_for(delivered.wait(), 2)
+        if interruption == "session_close":
+            await session.close(cancel_reason="session_closed")
+        elif interruption == "agent_cancel":
+            await session._cancel_stage("operation-1")
+        if interruption in {"session_close", "agent_cancel"}:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await task
+    finally:
+        await session.close()
+
+    assert sent == [completion]
+    dependency, = [fields for (_, name), fields in events if name == "dependency.call"]
+    assert dependency["status"] == 200
+    assert dependency["stage"] == "reply"
+    assert dependency["operation_id"] == "operation-1"
+    assert "cancel_reason" not in dependency
+    assert "error_type" not in dependency
+
+
 def test_bearer_uses_internal_token_when_action_token_is_unset(monkeypatch) -> None:
     monkeypatch.delenv("SGLANG_OMNI_ACTION_DECISION_TOKEN", raising=False)
     monkeypatch.setenv("SGLANG_OMNI_INTERNAL_MODEL_TOKEN", "internal-token")

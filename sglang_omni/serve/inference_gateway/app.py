@@ -187,6 +187,7 @@ class _Session:
         self.media_refcounts: dict[str, int] = {}
         self.media_bytes = 0
         self.tasks: dict[str, asyncio.Task[None]] = {}
+        self._stage_completed_at: dict[str, float] = {}
         self.send_lock = asyncio.Lock()
         self.closed = False
         self.reply_speech: GatewaySpeechSynthesizer | None = None
@@ -308,6 +309,9 @@ class _Session:
     async def send(self, payload: dict[str, Any]) -> None:
         async with self.send_lock:
             await self.websocket.send_json(payload)
+            if payload.get("type") == "stage.completed":
+                # Record delivery before upstream teardown or session cleanup can run.
+                self._stage_completed_at[payload["request_id"]] = time.perf_counter()
 
     async def _receive_json(self) -> dict[str, Any]:
         value = await asyncio.wait_for(
@@ -1382,19 +1386,10 @@ class _Session:
                 timeout=self.config.request_timeout_seconds,
             )
             await self._set_stage_availability(stage, True, "request_succeeded")
-            emit_service_event(
-                "omni-reply-worker",
-                "dependency.call",
-                logger_name=__name__,
-                peer=_stage_peer(stage),
-                component="inference_gateway",
-                stage=stage,
-                operation=stage,
-                status=200,
-                duration_ms=round((time.perf_counter() - started) * 1000, 3),
-                operation_id=logged_operation_id,
-            )
+            self._stage_completed_at.setdefault(request_id, time.perf_counter())
         except asyncio.CancelledError as exc:
+            if request_id in self._stage_completed_at:
+                raise
             level, cancel_reason = _dependency_cancellation(exc)
             emit_service_event(
                 "omni-reply-worker",
@@ -1414,6 +1409,8 @@ class _Session:
             await self.send({"type": "stage.cancelled", "request_id": request_id})
             raise
         except asyncio.TimeoutError:
+            if request_id in self._stage_completed_at:
+                return
             emit_service_event(
                 "omni-reply-worker",
                 "dependency.call",
@@ -1439,6 +1436,8 @@ class _Session:
                 }
             )
         except Exception as exc:
+            if request_id in self._stage_completed_at:
+                return
             upstream_logged_failure = (
                 isinstance(exc, UpstreamStageError) and exc.upstream_logged_failure
             ) or (
@@ -1477,6 +1476,20 @@ class _Session:
                 }
             )
         finally:
+            completed_at = self._stage_completed_at.pop(request_id, None)
+            if completed_at is not None:
+                emit_service_event(
+                    "omni-reply-worker",
+                    "dependency.call",
+                    logger_name=__name__,
+                    peer=_stage_peer(stage),
+                    component="inference_gateway",
+                    stage=stage,
+                    operation=stage,
+                    status=200,
+                    duration_ms=round((completed_at - started) * 1000, 3),
+                    operation_id=logged_operation_id,
+                )
             flush_task = self.segment_flush_tasks.pop(request_id, None)
             if flush_task is not None:
                 flush_task.cancel()

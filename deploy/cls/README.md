@@ -42,6 +42,7 @@ Reply 主题里的 Gateway 调用带 `component=inference_gateway`。按 `stage`
 `operation_id` 对齐 Worker 终态，`upstream_logged_failure=true` 表示 Reply 已记录终态错误。
 Gateway 的已知主动取消使用 INFO 和状态 499。Timeline 握手及媒体拒绝按 `phase` 和
 `reason_code` 聚合，握手尚未产生轮次时用连接请求 ID 查询。
+Gateway 发出 `stage.completed` 后依赖调用保留状态 200，客户端随后关闭会话时无需重复记一条取消。
 
 `artifact.archive.dropped` 每条代表同一 stage 和 reason 的一批丢弃，新日志累加
 `dropped_count`，历史日志每条计 1。记录里的链路 ID 对应这一批的一个样本。
