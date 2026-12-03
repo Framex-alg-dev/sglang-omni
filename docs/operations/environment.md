@@ -19,11 +19,13 @@
 | 外部 TTS | `10.199.0.5` | `http://10.199.0.5:60001/v1/tts/stream`，Gateway 的语音上游 |
 | Omni 模型 I/O COS 上传器 | `10.199.0.9` | 后台归档进程，无服务监听端口 |
 
-这里的地址以运行进程和监听端口为准。Agent `42000` 从 `/home/fsd/stable-test/D_video_call` 启动，当前由启动环境注入 Gateway、Action、Timeline 地址。该目录的 `.env` 仍有旧地址，恢复时应使用原部署入口注入的配置。Omni 容器配置由 8 号机 `/data/nvme1/omni-42110-20261126/staging-startup/private/` 提供。 [Agent 接入与恢复](staging_omni_handoff.md#agent-接入配置) · [服务接口](staging_omni_interfaces.md)
+这里的地址以运行进程和监听端口为准。Agent `42000` 的 Gateway、Action、Timeline 地址都由启动环境注入。Omni 容器的运行代码、按角色保存的 `.env` 和 Task Brain 独立配置见 [运行代码与环境文件](staging_omni_handoff.md#运行代码与环境文件)。
 
 ### staging Agent 的启动入口
 
-在 `10.0.50.14` 上使用系统级 systemd unit。Agent 对应 `stable-test-D.service`，进程目录为 `/home/fsd/stable-test/D_video_call`。Knowledge 对应 `stable-test-knowledge.service`，进程目录为 `/home/fsd/stable-test/knowledge-platform`。两份 unit 均在 `/etc/systemd/system/`，systemd 工作目录为 `/home/fsd/stable-test`。
+在 `10.0.50.14` 上使用系统级 systemd unit。Agent 对应 `stable-test-D.service`，进程目录为 `/home/fsd/stable-test/D_video_call`。Knowledge 对应 `stable-test-knowledge.service`，进程目录为 `/home/fsd/stable-test/knowledge-platform`。两份 unit 均在 `/etc/systemd/system/`，共用 `/home/fsd/stable-test/operations/launch.py`，systemd 工作目录为 `/home/fsd/stable-test`。
+
+核对 Agent 的 Omni 和 Knowledge 实际地址时，读 `/home/fsd/stable-test/config/local-overrides.json` 的 `D` 段。Gateway、Action、Timeline、Knowledge 四项已与运行进程核对一致。`/home/fsd/stable-test/D_video_call/.env` 和 `/home/fsd/stable-test/config/D.json` 仍包含历史上游地址，恢复时应沿用 systemd 入口及同一份覆盖配置。
 
 ```bash
 systemctl status stable-test-knowledge.service stable-test-D.service --no-pager

@@ -105,7 +105,23 @@ sudo ./start.py check
 # 角色：action、event、reply、router、gateway、uploader
 ```
 
-`private/<服务>.env` 保存私有环境，`private/<服务>.json` 保存容器启动规格，文件权限 `0600`。从 Git 升级需要新的只读运行时，并用新容器规格重建。原容器的 `restart` 会沿用其原挂载和环境。保留旧规格和运行时便于回滚。当前 Event 和 Reply 的并发配置分别来自 `release-30e8226-event-limit1/timeline-1115.yaml` 和 `release-ab9f01d1-reply-limit4/reply.yaml`，都位于 `staging-startup`。Task Brain 的原始规格在 `staging-startup/task-brain-gpu7-cutover/state.json`，单独管理。
+### 运行代码与环境文件
+
+在 Omni 宿主机 `10.199.0.9` 上，以下路径均相对于 `/data/nvme1/omni-42110-20261126/staging-startup`，表中标明绝对路径的项目除外。
+
+| 用途 | 服务器路径 |
+| --- | --- |
+| 容器恢复入口 | `start.py` |
+| Action、Timeline、Reply、Router、Gateway 的运行代码 | `release-30e8226-action-event/runtime/`，五个容器均将此 Git 发布快照只读挂载到 `/runtime`，目录内 `REVISION` 为 `30e8226f` |
+| Router 的独立入口文件 | `release-30e8226-action-event/runtime/deploy/staging_router_frontend.py`，容器内挂载为 `/deploy/router_frontend.py` |
+| 上述服务及 COS 上传器的私有环境 | `private/action.env`、`private/event.env`、`private/reply.env`、`private/router.env`、`private/gateway.env`、`private/uploader.env` |
+| 容器启动规格 | `private/<角色>.json`，保存镜像、启动参数、挂载和 GPU 等容器配置 |
+| Task Brain 独立发布 | 基础代码为 `release-ab9f01d1/runtime/`；独立启动脚本、环境和模型 YAML 分别为 `/home/ubuntu/task-brain-gpu7/start-patched.sh`、`/home/ubuntu/task-brain-gpu7/decision.env`、`/home/ubuntu/task-brain-gpu7/decision.yaml`，同目录提供 runner 覆盖文件 |
+| COS 上传器的运行代码 | `/data/nvme1/omni-42110-20261126/runtime/action-batch-ab9f01d1-uploader/` |
+
+`private/<角色>.env` 和 `private/<角色>.json` 的权限为 `0600`。凭据由部署节点注入。Task Brain 的原始容器规格在 `task-brain-gpu7-cutover/state.json`，`decision.env` 由其独立脚本加载。Agent `42000` 的环境配置位于另一台机器，见 [Agent 的启动与环境](environment.md#staging-agent-的启动入口)。
+
+从 Git 升级时导出新的只读运行时，并用新容器规格重建。原容器的 `restart` 会沿用其原挂载和环境。保留旧规格和运行时便于回滚。当前 Event 与 Reply 的并发 YAML 分别是 `release-30e8226-event-limit1/timeline-1115.yaml` 和 `release-ab9f01d1-reply-limit4/reply.yaml`。
 
 ### 新机器部署
 
