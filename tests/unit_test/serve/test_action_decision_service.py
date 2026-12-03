@@ -935,6 +935,7 @@ def test_action_batch_metadata_does_not_change_inference_or_idempotency(monkeypa
     from sglang_omni.serve.action_decision import service
 
     traces, lifecycle, archives = [], [], []
+    monkeypatch.setattr(service, "sample_cls_model_trace", lambda *_: False)
     monkeypatch.setattr(service, "emit_model_trace", lambda _, event, **fields: traces.append((event, fields)))
     monkeypatch.setattr(service, "emit_service_event", lambda _, event, **fields: lifecycle.append((event, fields)))
     monkeypatch.setattr(service, "get_model_io_recorder", lambda _: SimpleNamespace(
@@ -960,7 +961,7 @@ def test_action_batch_metadata_does_not_change_inference_or_idempotency(monkeypa
     expected = {
         "agent.request.received", "model.input.prepared", "model.request.started",
         "model.response.received", "action.resolved", "agent.response.sent",
-        "inference.started", "inference.completed",
+        "inference.completed",
     }
     assert {event for event, fields in traces + lifecycle
             if fields.get("action_batch_id") == "action_batch_http"} == expected

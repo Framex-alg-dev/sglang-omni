@@ -21,6 +21,7 @@ from sglang_omni.utils.framex_service_logs import (
     emit_service_event,
     valid_correlation_id,
 )
+from sglang_omni.utils.model_trace_logs import sample_cls_model_trace
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,7 @@ async def model_request_log(
     *,
     operation_id: str,
     logger_name: str,
+    summary_fields: Mapping[str, Any] | None = None,
 ) -> AsyncIterator[None]:
     """Emit exactly one terminal lifecycle event for a model request."""
 
@@ -92,19 +94,21 @@ async def model_request_log(
     logged_operation_id = correlation_id_or_digest(
         operation_id, prefix="legacy_operation"
     )
+    fields = summary_fields or {}
     with bind_service_log_context(
         request_id=context.request_id,
         root_session_id=context.root_session_id,
         agent_session_id=context.agent_session_id,
         turn_id=context.turn_id,
     ):
-        emit_service_event(
-            service,
-            "inference.started",
-            logger_name=logger_name,
-            operation=operation,
-            operation_id=logged_operation_id,
-        )
+        if sample_cls_model_trace(context.root_session_id, context.request_id):
+            emit_service_event(
+                service,
+                "inference.started",
+                logger_name=logger_name,
+                operation=operation,
+                operation_id=logged_operation_id,
+            )
         try:
             yield
         except asyncio.CancelledError:
@@ -118,6 +122,7 @@ async def model_request_log(
                 status=499,
                 duration_ms=_duration_ms(started),
                 error_type="CancelledError",
+                **fields,
             )
             raise
         except Exception as exc:
@@ -131,6 +136,7 @@ async def model_request_log(
                 status=500,
                 duration_ms=_duration_ms(started),
                 error_type=type(exc).__name__,
+                **fields,
             )
             raise
         else:
@@ -142,6 +148,7 @@ async def model_request_log(
                 operation_id=logged_operation_id,
                 status=200,
                 duration_ms=_duration_ms(started),
+                **fields,
             )
 
 

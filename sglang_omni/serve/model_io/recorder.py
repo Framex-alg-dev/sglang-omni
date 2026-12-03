@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 _DATA_URI = re.compile(r"^data:([^;,]+)?(?:;[^,]*)?;base64,(.*)$", re.DOTALL)
 _SAFE_COMPONENT = re.compile(r"[^A-Za-z0-9_.:-]+")
 _DROP_REPORT_INTERVAL_SECONDS = 60.0
+_USAGE_REFRESH_SECONDS = 5.0
 _SERVICE_BY_STAGE = {
     "event": "omni-event-worker",
     "router": "omni-reply-worker",
@@ -202,6 +203,8 @@ class ModelIORecorder:
     ) -> None:
         self.root = root
         self.max_bytes = max_bytes
+        self._spool_bytes: int | None = None
+        self._usage_refresh_at = 0.0
         self._queue: queue.Queue[_Record] = queue.Queue(maxsize=queue_size)
         self._thread: threading.Thread | None = None
         self._state_lock = threading.Lock()
@@ -292,6 +295,8 @@ class ModelIORecorder:
             try:
                 self._write(item)
             except Exception as exc:
+                # A failed write can leave partial files in the shared spool.
+                self._spool_bytes = None
                 self._emit_archive_event(
                     item.stage,
                     item.context,
@@ -350,9 +355,27 @@ class ModelIORecorder:
                 dropped_count=count,
             )
 
+    def _at_local_byte_cap(self) -> bool:
+        if self.max_bytes <= 0:
+            return False
+        assert self.root is not None
+        # Reconcile concurrent writers and uploader pruning periodically. Admitting
+        # writes near the shared cap still requires a fresh view of the spool.
+        margin = min(self.max_bytes, max(128 * 1024**2, self.max_bytes // 8))
+        used = self._spool_bytes
+        if (
+            used is None
+            or time.monotonic() >= self._usage_refresh_at
+            or self.max_bytes - margin <= used < self.max_bytes
+        ):
+            used = _tree_bytes(self.root)
+            self._spool_bytes = used
+            self._usage_refresh_at = time.monotonic() + _USAGE_REFRESH_SECONDS
+        return used >= self.max_bytes
+
     def _write(self, item: _Record) -> None:
         assert self.root is not None
-        if self.max_bytes > 0 and _tree_bytes(self.root) >= self.max_bytes:
+        if self._at_local_byte_cap():
             with self._state_lock:
                 self._count_archive_drop(item, "local_byte_cap")
             return
@@ -437,7 +460,7 @@ class ModelIORecorder:
         manifest_payload = _atomic_json(call_dir / "manifest.json", manifest)
         manifest_sha = hashlib.sha256(manifest_payload).hexdigest()
         total_bytes = sum(record["bytes"] for record in files) + len(manifest_payload)
-        _atomic_json(
+        ready_payload = _atomic_json(
             call_dir / "ready.json",
             {
                 "schema_version": "omni-model-io-ready.v1",
@@ -448,6 +471,8 @@ class ModelIORecorder:
                 "total_bytes": total_bytes,
             },
         )
+        if self._spool_bytes is not None:
+            self._spool_bytes += total_bytes + len(ready_payload)
         self._emit_archive_event(
             item.stage,
             item.context,
@@ -482,10 +507,18 @@ class ModelIORecorder:
 
 def _tree_bytes(root: Path) -> int:
     total = 0
-    for path in root.rglob("*"):
+    pending: list[str | Path] = [root]
+    while pending:
         try:
-            if path.is_file() and not path.is_symlink():
-                total += path.stat().st_size
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except FileNotFoundError:
+                        continue
         except FileNotFoundError:
             continue
     return total

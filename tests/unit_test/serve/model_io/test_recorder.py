@@ -5,6 +5,7 @@ import threading
 import time
 from pathlib import Path
 
+from sglang_omni.serve.model_io import recorder as recorder_module
 from sglang_omni.serve.model_io.recorder import ModelIORecorder
 
 
@@ -172,6 +173,31 @@ def test_local_byte_cap_reports_drops_when_closing(tmp_path, monkeypatch) -> Non
     assert sum(item["dropped_count"] for item in drops) == 3
     assert {item["reason"] for item in drops} == {"local_byte_cap"}
     assert all(item["request_id"] is None and item["root_session_id"] == "valid-session" for item in drops)
+
+
+def test_spool_usage_reuses_scan_below_cap_and_rechecks_near_cap(tmp_path, monkeypatch):
+    limit = 16 * 1024**3
+    scans = iter((limit // 2, limit, limit // 2))
+    monkeypatch.setattr(recorder_module, "_tree_bytes", lambda _: next(scans))
+    recorder = ModelIORecorder(None, max_bytes=limit)
+    recorder.root = tmp_path
+
+    assert not recorder._at_local_byte_cap()
+    assert not recorder._at_local_byte_cap()
+    recorder._spool_bytes = limit - 1024
+    assert recorder._at_local_byte_cap()
+    assert recorder._at_local_byte_cap()
+    recorder._usage_refresh_at = 0.0
+    assert not recorder._at_local_byte_cap()
+
+
+def test_spool_scan_excludes_symbolic_links(tmp_path):
+    direct = tmp_path / "archive"
+    direct.mkdir()
+    (direct / "ready.json").write_bytes(b"ready")
+    (tmp_path / "archive-link").symlink_to(direct, target_is_directory=True)
+    (tmp_path / "file-link").symlink_to(direct / "ready.json")
+    assert recorder_module._tree_bytes(tmp_path) == len(b"ready")
 
 
 def test_close_reports_timeout_without_losing_stop_request(tmp_path, monkeypatch) -> None:

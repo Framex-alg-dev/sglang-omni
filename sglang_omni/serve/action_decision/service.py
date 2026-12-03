@@ -32,7 +32,7 @@ from sglang_omni.serve.streaming_request import (
     serve_streamed_requests,
 )
 from sglang_omni.utils.structured_logs import emit_structured_log
-from sglang_omni.utils.model_trace_logs import emit_model_trace
+from sglang_omni.utils.model_trace_logs import emit_model_trace, sample_cls_model_trace
 from sglang_omni.utils.framex_service_logs import (
     adopt_request_id,
     bind_service_log_context,
@@ -188,16 +188,17 @@ async def _decide_with_service_log(
         agent_session_id=agent_session_id,
         turn_id=turn_id,
     ):
-        emit_service_event(
-            "omni-action-worker",
-            "inference.started",
-            logger_name=__name__,
-            operation=operation,
-            operation_id=operation_id,
-            decision_point_id=decision_point_id,
-            agent_session_id=agent_session_id,
-            **_action_trace_fields(request),
-        )
+        if sample_cls_model_trace(root_session_id, trace_request_id):
+            emit_service_event(
+                "omni-action-worker",
+                "inference.started",
+                logger_name=__name__,
+                operation=operation,
+                operation_id=operation_id,
+                decision_point_id=decision_point_id,
+                agent_session_id=agent_session_id,
+                **_action_trace_fields(request),
+            )
         try:
             decision = await engine.decide(request)
         except asyncio.CancelledError:

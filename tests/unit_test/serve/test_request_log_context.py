@@ -15,8 +15,10 @@ from sglang_omni.utils.framex_service_logs import (
 )
 
 
+@pytest.mark.parametrize("sampled", [False, True])
 def test_payload_context_is_bound_to_the_complete_model_lifecycle(
     monkeypatch: pytest.MonkeyPatch,
+    sampled: bool,
 ) -> None:
     events: list[tuple[str, dict[str, object]]] = []
     monkeypatch.setattr(
@@ -24,6 +26,7 @@ def test_payload_context_is_bound_to_the_complete_model_lifecycle(
         "emit_service_event",
         lambda _service, event, **fields: events.append((event, fields)),
     )
+    monkeypatch.setattr(request_log_context, "sample_cls_model_trace", lambda *_: sampled)
     context = payload_request_log_context(
         {
             "log_context": {
@@ -43,6 +46,7 @@ def test_payload_context_is_bound_to_the_complete_model_lifecycle(
             context,
             operation_id="operation-1",
             logger_name=__name__,
+            summary_fields={"input_prepare_ms": 12.0},
         ):
             assert current_service_log_context().request_id == (
                 "req_0123456789abcdfg"
@@ -53,11 +57,10 @@ def test_payload_context_is_bound_to_the_complete_model_lifecycle(
 
     asyncio.run(run())
 
-    assert [event for event, _ in events] == [
-        "inference.started",
-        "inference.completed",
-    ]
+    expected = ["inference.started", "inference.completed"] if sampled else ["inference.completed"]
+    assert [event for event, _ in events] == expected
     assert events[-1][1]["status"] == 200
+    assert events[-1][1]["input_prepare_ms"] == 12.0
     assert current_service_log_context().request_id is None
 
 
@@ -94,6 +97,7 @@ def test_model_lifecycle_has_exactly_one_cancelled_terminal_event(
         "emit_service_event",
         lambda _service, event, **_fields: events.append(event),
     )
+    monkeypatch.setattr(request_log_context, "sample_cls_model_trace", lambda *_: False)
     context = payload_request_log_context(
         {},
         fallback_request_id="operation-1",
@@ -111,4 +115,4 @@ def test_model_lifecycle_has_exactly_one_cancelled_terminal_event(
                 raise asyncio.CancelledError
 
     asyncio.run(run())
-    assert events == ["inference.started", "inference.cancelled"]
+    assert events == ["inference.cancelled"]

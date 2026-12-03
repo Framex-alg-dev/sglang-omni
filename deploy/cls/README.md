@@ -46,15 +46,16 @@ Gateway 的已知主动取消使用 INFO 和状态 499。Timeline 握手及媒�
 `artifact.archive.dropped` 每条代表同一 stage 和 reason 的一批丢弃，新日志累加
 `dropped_count`，历史日志每条计 1。记录里的链路 ID 对应这一批的一个样本。
 
+如果 Action 确认运行 R14 RetBlend50，但 Knowledge Active 发布仍绑定 V10，先让 Knowledge 支持 R14 的精确模型绑定。使用现有正文和来源摘要发布独立版本，`model_id` 与 `model_version` 同为 `c666-r14-mia-retblend-50-native-fp8`，目录与映射仍用 `taxonomy4-global210-review-v1`。固定 ID 回读核对正文摘要和运行绑定后再激活，随后确认 Agent 下发新 release ID。保留 V10 发布供回滚。
+
 ## LogListener 与密钥
 
 使用[腾讯云官方安装指南](https://cloud.tencent.com/document/product/614/122939)安装宿主机 LogListener，指定真实 CLS 地域及网络方式。
 凭据只交给 LogListener 并使用其加密存储；部署私密文件须为 0600。不放入 Git、示例、镜像、服务业务环境或验收报告。
 每个写入身份仅能上传到所属主题。配置与查询由独立管理/只读身份完成，不给 Worker 扩大权限。
 不要采内部 replay/diagnostic、原始媒体、签名 URL 或任何凭据；上线前先关闭逐帧服务日志。
-六阶段模型调用日志允许保存经过凭据与手机号脱敏的文本提示词、文本输入、模型文本输出
-和最终 Agent payload，以便在 CLS 中直接核对下发结果。音频、视频、图片等二进制内容只写
-有界元数据，完整内容由 COS 归档承担。
+正常推理在 CLS 保留终态摘要。Reply 摘要包含输入准备、Worker 送出首个文本分片及模型流式发送结束的耗时。Timeline 仍独立计模型尝试和窗口回传。连接生命周期及归档凭据日志继续由各自事件承载。
+六阶段明细在本地诊断日志保留，CLS 按 `root_session_id` 确定性抽样 1% 的会话，缺少会话 ID 时用 `request_id` 抽样。失败模型调用的结果明细仍写 CLS。抽中时可以跨 Worker 核对经过凭据和手机号脱敏的提示词、输入、输出及下发结果。二进制内容只写有界元数据，完整内容由 COS 归档承担。
 
 ## 验收
 

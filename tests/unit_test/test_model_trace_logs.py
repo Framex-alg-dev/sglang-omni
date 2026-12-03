@@ -71,6 +71,7 @@ def test_cls_safe_redacts_secrets_embedded_in_text() -> None:
 
 
 def test_emit_model_trace_adds_shared_correlation_fields(monkeypatch) -> None:
+    monkeypatch.setattr("sglang_omni.utils.model_trace_logs._CLS_TRACE_SAMPLE_PERCENT", 100)
     captured = {}
     captured_service = {}
 
@@ -131,6 +132,7 @@ def test_emit_model_trace_is_fail_open(monkeypatch) -> None:
 def test_emit_model_trace_mirrors_full_text_into_cls_app_log(
     tmp_path, monkeypatch
 ) -> None:
+    monkeypatch.setattr("sglang_omni.utils.model_trace_logs._CLS_TRACE_SAMPLE_PERCENT", 100)
     monkeypatch.setattr(
         "sglang_omni.utils.model_trace_logs.emit_structured_log",
         lambda *_args, **_kwargs: True,
@@ -165,3 +167,27 @@ def test_emit_model_trace_mirrors_full_text_into_cls_app_log(
     assert record["root_session_id"] == "session-1"
     assert record["model_session_id"] == "session-1"
     assert record["model_input"]["system_prompt"] == "完整中文提示词"
+
+
+def test_unsampled_model_trace_keeps_local_detail_and_cls_failures(monkeypatch) -> None:
+    local, cls = [], []
+    monkeypatch.setattr("sglang_omni.utils.model_trace_logs._CLS_TRACE_SAMPLE_PERCENT", 0)
+    monkeypatch.setattr(
+        "sglang_omni.utils.model_trace_logs.emit_structured_log",
+        lambda _, event, **fields: local.append((event, fields["root_session_id"])) or True,
+    )
+    monkeypatch.setattr(
+        "sglang_omni.utils.model_trace_logs._emit_cls_service_log",
+        lambda _, event, **fields: cls.append((event, fields["fields"]["root_session_id"])) or True,
+    )
+    for component in ("timeline", "action", "reply"):
+        assert emit_model_trace(
+            "reply", "model.input.prepared", component=component, sequence=2,
+            root_session_id="root-session", request_id=f"{component}-attempt-1",
+        )
+    assert emit_model_trace(
+        "reply", "model.response.received", component="reply", sequence=4,
+        root_session_id="root-session", request_id="reply-attempt-2", status="error",
+    )
+    assert len(local) == 4
+    assert cls == [("model.response.received", "root-session")]
