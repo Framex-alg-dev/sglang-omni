@@ -13,6 +13,14 @@
 | [Gateway](#gateway) | Agent 在同一会话调 Router、Brain、Reply 或语音阶段 | 转发阶段结果、流式增量和 PCM，管理媒体引用、超时和取消 | `18213/v1/inference-session`，会话 WS v4 |
 | [Task Brain](#task-brain) | 需要规划工具和参数，例如查天气 | 返回受 Agent JSON Schema 约束的计划。Agent 校验并执行工具，Reply 根据结果组织回答 | Gateway `stage=brain` → `127.0.0.1:18247/brain/v1/chat/completions/realtime` |
 
+## 业务调用顺序
+
+1. **先提交用户输入，再判断本轮走哪条链路。** Agent 将文本或原始用户音频和 Router 的提示词快照发给 Gateway 的 `classifier` 阶段。Gateway 转发到 CPU Router `18216`，后者调用 Reply Worker `18205` 生成分类码，并回传路由标志。摄像头画面由 Agent 保留，供后续实际理解画面的阶段使用。
+2. **再按路由结果处理。** `0` 交给 Reply 直接回答；`2` 先由 Agent 绑定本轮可用的画面证据，再交给 Reply。`1` 进入 Task Brain 规划工具和参数；`3` 先由 Agent 绑定所需的多模态证据，再进入 Task Brain。走工具链时，Agent 校验并执行工具，拿到结果后把已确认事实交给 Reply 生成最终回答。Agent 同时结合活动任务和输出控制决定这一轮的实际去向。
+3. **最后交付用户可感知的回复。** Reply 流式产出正文，Agent 把可播内容交给 TTS，再通过 RTC 交付音频。若启用了预生成，候选回复可以与路由并行，但由 Agent 确认路由和本轮上下文后才提交给用户。
+
+动作和事件各走自己的连接。常规动作先由 Agent 发起身体或表情 Recall，再按候选和通道占用派发。事件先由 Timeline 生成检测窗口和事件结果，再由 Agent 根据白名单及策略决定是否建立 Sensor 任务；事件的固定动作与回复音频由 Agent 在同一任务中配对。
+
 ## 探针准备
 
 下列探针使用隔离环境的地址、凭据和测试输入。Python 示例用 Python 3.11 或以上版本；WS 探针需要支持 `proxy` 参数的 `websockets`（15 或以上），Router HTTP 探针需要 `httpx` 和 `msgpack`，Shell 探针需要 `curl` 和 `jq`。准备对应的快照 JSON 和测试媒体后，再按每节的通过条件读取回执。
@@ -484,7 +492,7 @@ Agent 发 Gateway `stage=classifier`。上游 `WS /v1/task-classification/realti
 
 ### 最小请求与预期回执（Router v7）
 
-设置 `ROUTER_HTTP_URL`、`ROUTER_TOKEN`、`ROUTER_SNAPSHOT`。地址填完整的 `http://<候选主机>:<端口>/v1/task-classification`，快照是本地 JSON。用同一发布的提示词分别发送两条文本，问候应返回 `0`，查实时天气应返回 `1`。天气样例只验证路由判断。需要验证 `2`、`3` 时，分别使用只要求多模态理解、同时要求多模态理解和工具的用例，并按下表校验标志；Router 入口只发送文本或原始音频，实际图像交给被路由到的后续阶段。
+设置 `ROUTER_HTTP_URL`、`ROUTER_TOKEN`、`ROUTER_SNAPSHOT`。地址填完整的 `http://<候选主机>:<端口>/v1/task-classification`，快照是本地 JSON。探针用同一提示词发布验证四类文本，逐条检查路由码、双标志及目标。用例中提到的画面是后续阶段要使用的证据；此处发送的是实际的文本型 Router 请求，`media=[]`。工具用例只验证分类结果。
 
 ```python
 import json
@@ -501,11 +509,13 @@ headers = {
     "Content-Type": "application/msgpack",
 }
 cases = (
-    ("普通问候", "你好，请用一句话回复。", 0, False),
-    ("工具请求", "查一下明天北京天气，需要带伞吗？", 1, True),
+    ("普通问候", "你好，请用一句话回复。", 0, False, False, "direct", "BRAIN1"),
+    ("工具请求", "查一下明天北京天气，需要带伞吗？", 1, True, False, "delegate", "BRAIN2"),
+    ("只需要画面", "这个手势是什么意思？", 2, False, True, "direct", "BRAIN1"),
+    ("需要画面和工具", "查一下这个地方的天气。", 3, True, True, "delegate", "BRAIN2"),
 )
 with httpx.Client(timeout=30, trust_env=False) as client:
-    for label, text, code, needs_mcp in cases:
+    for label, text, code, needs_mcp, needs_multimodal, route_token, route in cases:
         request_id = uuid4().hex
         payload = {
             "contract_version": 7, "router_profile": "v1.0",
@@ -523,8 +533,9 @@ with httpx.Client(timeout=30, trust_env=False) as client:
         result = response.json()
         assert result["contract_version"] == 7 and result["request_id"] == request_id, result
         assert result["route_code"] == code, (label, result)
-        assert result["needs_mcp"] is needs_mcp and result["needs_multimodal"] is False, (label, result)
-        print(label, request_id, result["route_code"], result["needs_mcp"], result["needs_multimodal"])
+        assert result["needs_mcp"] is needs_mcp and result["needs_multimodal"] is needs_multimodal, (label, result)
+        assert result["route_token"] == route_token and result["route"] == route, (label, result)
+        print(label, request_id, code, needs_mcp, needs_multimodal, route_token, route)
 ```
 
 ### 内部处理
@@ -535,12 +546,12 @@ with httpx.Client(timeout=30, trust_env=False) as client:
 
 ### 输出和错误
 
-| `route_code` | `needs_mcp` | `needs_multimodal` | `route_token` / `route` |
-| --- | --- | --- | --- |
-| 0 | false | false | `direct` / `BRAIN1` |
-| 1 | true | false | `delegate` / `BRAIN2` |
-| 2 | false | true | `direct` / `BRAIN1` |
-| 3 | true | true | `delegate` / `BRAIN2` |
+| `route_code` | `needs_mcp` | `needs_multimodal` | `route_token` / `route` | Agent 下一步 |
+| --- | --- | --- | --- | --- |
+| 0 | false | false | `direct` / `BRAIN1` | 直接请求 Reply |
+| 1 | true | false | `delegate` / `BRAIN2` | Task Brain 规划，Agent 执行工具，Reply 使用结果 |
+| 2 | false | true | `direct` / `BRAIN1` | 绑定本轮画面证据，再请求 Reply |
+| 3 | true | true | `delegate` / `BRAIN2` | 绑定多模态证据，再规划和执行工具，最后生成回复 |
 
 HTTP 直接返回 JSON。WS 返回 `type="response.completed"`，其中 `response` 字段含相同的结果对象。除上表字段，还回显请求、会话、轮次、`identity_epoch`、`input_revision` 和 `contract_version`，并给出 `model_id`、`model_version`、`response_locale`、`output_directive`、`task_directive`、`media_directive`、`request_cue`。本 profile 的标准路由分别返回 `keep`、`keep`、`none` 和 `null` 作为四个指令或提示字段。
 
@@ -568,6 +579,17 @@ HTTP 直接返回 JSON。WS 返回 `type="response.completed"`，其中 `respons
 ```
 
 HTTP `400` 查 MessagePack 编码，`413` 查报文上限，`422` 查 v7 请求和提示词绑定。若返回 `502` 或分类超时，对照 `18216` 和 `18205` 的请求日志，确认是非法分类码、共享 Worker 排队还是上游调用失败。若直连正常、经 Gateway 失败，查 `classifier` 上游地址及 Bearer。WS 失败时按 `request_id` 读取 `error`。 [接口和解析](../../sglang_omni/serve/task_classification/service.py) · [模型输入](../../sglang_omni/serve/task_classification/client_model.py) · [路由转换](../../sglang_omni/serve/task_classification/pipeline.py) · [staging 启动入口](../../deploy/staging_router_frontend.py)
+
+### 隔离模型实测（路由 2 和 3）
+
+2026-12-03 在 15 号机用 `30e8226f`、Qwen3-Omni FP8 Reply Worker 和 Router v7 / `v1.0` 各跑一次。通过回环 Gateway 发送 `stage=classifier`。两条都是新会话的文本请求，`payload.contract_version=7`、`media=[]`、`media_refs=[]`、`router_history=[]`，三个任务状态字段均为 `false`。快照来自 42110 的 Knowledge 验收归档，发布 ID 为 `sglang_omni_router_v1_0_d856cf01d3da4dd9a196d0424a77f4f3`，摘要为 `d7391d5fcb97c74dc638045f0b30ac703a72f79adccc6b2a6ed6446c434024c4`。
+
+| 请求 `payload.text` | 预期 `route_code` / `needs_mcp` / `needs_multimodal` | 实际回执 | 发出阶段请求到完成 |
+| --- | --- | --- | --- |
+| 这个手势是什么意思？ | `2 / false / true` | `2 / false / true`，`direct / BRAIN1`，`stage.completed` | 230.2 ms |
+| 查一下这个地方的天气。 | `3 / true / true` | `3 / true / true`，`delegate / BRAIN2`，`stage.completed` | 85.4 ms |
+
+请求 ID 分别为 `78b480068b204edebddc97e171312d67` 和 `dcb9a5440bfd447f93ca19ff13ac71f6`，v7 回执均正确回显。耗时是单次样例的 Gateway 往返时间。此次验收覆盖分类回执；画面理解、工具执行和最终回复按上文的业务顺序另行验收。
 
 ## Gateway
 
