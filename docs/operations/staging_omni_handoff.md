@@ -383,6 +383,10 @@ curl -fsS -H "Authorization: Bearer $BRAIN_TOKEN" http://127.0.0.1:18247/brain/h
 - 2026-12-03 在 staging 经 Gateway 验证工具路由返回 `route_code=1`，Task Brain 按样例 JSON Schema 返回 `{"city":"北京"}`，该次阶段约 116 ms。实际 Agent 工具执行和工具结果进入最终回复仍按切流验收项确认。
 - 2026-12-03 等相关端口连接清空后，按 Reply、Router、Gateway 的顺序切到 `30e8226f`。Reply 保持并发 4，预热完成；Router 普通对话和工具分类分别返回 `0`、`1`；Gateway 在私网 `18213` 完成 v4 握手和流式回复，并经原 Task Brain 返回符合样例 JSON Schema 的结果。三个旧容器保留供回滚。
 
+### 2026-12-03 隔离多模态验收
+
+15 号机使用 Agent `f456259` 和实拍 JPEG 验证两条下游链路。路由 `2` 的正式 Reply 请求带图并完成文本回复；路由 `3` 的 Task Brain 请求带图，真实地图及天气工具成功，最终 Reply 使用工具事实生成文本。此轮覆盖到 Agent 文本完成回执，TTS、RTC 和浏览器播放仍按切流验收项执行。 [请求、回执与结果](staging_omni_interfaces.md#隔离实拍链路路由-2-和-3)
+
 ### 2026-12-02 隔离部署记录
 
 在 15 号机用 GPU 0、2、3 和回环备用端口启动 `3a3ca25e`。本轮按切换前的 staging 旧并发值 Action 2、Timeline 4、Reply 32 复现，Router 启动脚本与 staging 运行文件字节一致。验收使用预置的真实模型资产、测试提示词和临时凭据。

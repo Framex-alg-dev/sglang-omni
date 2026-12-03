@@ -589,7 +589,18 @@ HTTP `400` 查 MessagePack 编码，`413` 查报文上限，`422` 查 v7 请求�
 | 这个手势是什么意思？ | `2 / false / true` | `2 / false / true`，`direct / BRAIN1`，`stage.completed` | 230.2 ms |
 | 查一下这个地方的天气。 | `3 / true / true` | `3 / true / true`，`delegate / BRAIN2`，`stage.completed` | 85.4 ms |
 
-请求 ID 分别为 `78b480068b204edebddc97e171312d67` 和 `dcb9a5440bfd447f93ca19ff13ac71f6`，v7 回执均正确回显。耗时是单次样例的 Gateway 往返时间。此次验收覆盖分类回执；画面理解、工具执行和最终回复按上文的业务顺序另行验收。
+请求 ID 分别为 `78b480068b204edebddc97e171312d67` 和 `dcb9a5440bfd447f93ca19ff13ac71f6`，v7 回执均正确回显。耗时是单次样例的 Gateway 往返时间。带画面和真实工具的验证见下节。
+
+### 隔离实拍链路（路由 2 和 3）
+
+2026-12-03 在 15 号机用 Agent `f456259` 及配套 Brain core，经回环 Gateway 调用真实 FP8 Worker。Omni 运行代码以 `30e8226f` 为基线，隔离 Task Brain 带现有 grammar 修复。两条输入各含一帧天安门实拍 JPEG 和合成中文测试语音，经 Agent 的媒体入口及语音提交链路进入会话。图片缩到 `672×896` 并移除 EXIF，JPEG SHA-256 为 `6fd14c0f13531b6baf718d24a5503ad8d5292baca4cd45931aa8bb652ec5d9be`。 [实拍来源（Wu Huanqi）](https://commons.wikimedia.org/wiki/File:The_Gate_of_Heavenly_Peace.jpg) · [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
+
+| 语音输入 | 画面实际送达与处理顺序 | Agent 最终文本 |
+| --- | --- | --- |
+| 请看画面，这是什么地方？ | Router `2 / false / true`。Agent 上传 `user_camera` JPEG，收到 `media.ack`，正式 Reply 请求引用该帧并完成 | 这里是天安门广场。 |
+| 帮我查一下画面里这个地方明天的天气。 | Router `3 / true / true`。Task Brain 的规划和工具后续请求均引用该帧。Brain 先给出 `weather.lookup`（`city=天安门`，`date=明天`），Agent 实际调用地图地理编码和天气预报，再将已确认天气事实交给最终 Reply。最终 Reply 的 `media_refs` 为空 | 天安门明天天气晴朗，气温在-1℃到9℃之间，降水概率为0%，适合出行。 |
+
+两条均收到 `stage.completed` 及 Agent 文本完成回执，任务状态为 `completed`。路由 `2` 的正式 Reply 请求 ID 为 `response-ecc21021888a466a8b128496d0e30209:reply`；路由 `3` 的首次 Brain 请求 ID 为 `brain-inference-27625279721c4395b63208f522137e3b`，最终 Reply 请求 ID 为 `response-f598d86f30284a7aacedbb8a69666b4f:reply`。路由 `3` 的实际天气回执对应 `2026-12-04`，最低 `-1.09℃`、最高 `9.14℃`、降水概率 `0%`，最终文本采用整数温度。验收收口为 Agent 文本完成，语音合成、RTC 和浏览器播放单独验收。
 
 ## Gateway
 
