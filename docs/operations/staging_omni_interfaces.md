@@ -2,14 +2,20 @@
 
 本页描述 staging Agent 使用的 Omni 契约。端口、权重、启动环境和发布顺序见 [部署交接](staging_omni_handoff.md)。示例使用隔离环境地址和测试媒体。需要 `prompt_snapshot` 的接口应从 Agent 联调输入拿对应 Knowledge 快照，保留发布 ID、绑定和摘要。
 
-| 服务 | Agent 实际入口 | 处理单元 | 结果 |
+## 业务用途
+
+| 服务 | 什么时候调用 | 结果及接收方 | Staging 入口 |
 | --- | --- | --- | --- |
-| [Timeline Event](#timeline-event) | 直连 `18218/v1/timeline`，WS v3 | 一个会话时序流中的检测窗口 | `type="window.result"` 的 `events` |
-| [Action Recall](#action-recall) | 直连 `18249/v1/action-recall`，WS v2 | 单通道的 Body 或 Expression 请求 | `type="response.completed"` 的 `response` |
-| [Reply](#reply) | Gateway `stage=reply` → `18205/v1/chat/completions/realtime` | 一次文本或多模态回复 | OpenAI 格式文本增量和完成回执 |
-| [Router](#router) | Gateway `stage=classifier` → `18216/v1/task-classification/realtime` | 一轮文本或原始音频的路由判断 | `route_code` 和能力标志 |
-| [Gateway](#gateway) | `18213/v1/inference-session`，WS v4 | 一个会话内的并行阶段与媒体引用 | `stage.*`、`speech.*` |
-| [Task Brain](#task-brain) | Gateway `stage=brain` → `127.0.0.1:18247/brain/v1/chat/completions/realtime` | 一次任务规划 | OpenAI 格式结果，内容为 Agent schema 约束的文本 |
+| [Timeline Event](#timeline-event) | 持续观察用户，如检测打哈欠或挥手 | 返回检测窗口内的事件。Agent 按白名单决定是否触发 Sensor，并配对固定动作与回复音频 | 直连 `18218/v1/timeline`，WS v3 |
+| [Action Recall](#action-recall) | 用户提出动作指令，或角色需要根据输入、画面或说话片段选动作 | 身体动作和表情各自返回候选，由 Agent 派发。Sensor 固定动作由 Agent 直接选定 | 直连 `18249/v1/action-recall`，Worker WS v2 |
+| [Reply](#reply) | 普通对话，或根据工具结果生成最终回答 | 按 Agent 下发的人设、上下文和业务事实流式生成正文，后续语音链生成 PCM | Gateway `stage=reply` → `18205/v1/chat/completions/realtime` |
+| [Router](#router) | 在一轮输入开始时判断是否需要工具或多模态理解 | 返回路由码和能力标志，由 Agent 选择后续链路。CPU 前端使用 Reply Worker 做分类推理 | Gateway `stage=classifier` → `18216/v1/task-classification/realtime` |
+| [Gateway](#gateway) | Agent 在同一会话调 Router、Brain、Reply 或语音阶段 | 转发阶段结果、流式增量和 PCM，管理媒体引用、超时和取消 | `18213/v1/inference-session`，会话 WS v4 |
+| [Task Brain](#task-brain) | 需要规划工具和参数，例如查天气 | 返回受 Agent JSON Schema 约束的计划。Agent 校验并执行工具，Reply 根据结果组织回答 | Gateway `stage=brain` → `127.0.0.1:18247/brain/v1/chat/completions/realtime` |
+
+## 探针准备
+
+下列探针使用隔离环境的地址、凭据和测试输入。Python 示例用 Python 3.11 或以上版本；WS 探针需要支持 `proxy` 参数的 `websockets`（15 或以上），Router HTTP 探针需要 `httpx` 和 `msgpack`，Shell 探针需要 `curl` 和 `jq`。准备对应的快照 JSON 和测试媒体后，再按每节的通过条件读取回执。
 
 ## Worker 请求传输 v2
 
@@ -155,11 +161,20 @@ Timeline 入口的服务默认上限是单包 `8 MiB`、每条连接待处理 `6
 }
 ```
 
-`events` 中每项由 `event_type` 和 `summary` 组成。空列表表示已完成检测且该窗未命中。服务可能另外附带 `log_context` 用于日志关联。`audio_video` 对应音频 `complete`，`video_only` 对应 `missing`、`gapped` 或 `behind`。排查按媒体回执、窗口、事件码、Agent 白名单、Sensor 投递依次定位。 [会话入口](../../sglang_omni/serve/timeline_detection/service.py) · [组窗](../../sglang_omni/serve/timeline_detection/window.py) · [推理](../../sglang_omni/serve/timeline_detection/client_model.py) · [结果契约](../../framex_event_policy/windows.py)
+`events` 中每项由 `event_type` 和 `summary` 组成。空列表表示已完成检测且该窗未命中。服务可能另外附带 `log_context` 用于日志关联。`audio_video` 对应音频 `complete`，`video_only` 对应 `missing`、`gapped` 或 `behind`。
 
-### 仅视频直连探针
+| 排障现象 | 检查点 |
+| --- | --- |
+| 握手失败或快照回执不一致 | 核对 Bearer、模型 ID、v3、发布 ID 和摘要 |
+| `media.ack` 缺失 | 检查二进制长度、序号及三个 epoch，确认入口队列能接收 |
+| 收到 ACK，但无 `window.result` | 检查视频帧是否送达及媒体时间是否推进；日志 `no_video` 表示缺视频，当前配置的纯音频输入不会生成检测窗口 |
+| `events` 为空或命中未触发 Sensor | 先用包含目标事件的连续证据验命中；命中后检查 Agent 白名单、频控和 Sensor 投递 |
 
-使用 `websockets`，预先设置 `TIMELINE_WS_URL`、`TIMELINE_TOKEN`、`TIMELINE_SNAPSHOT` 和 `JPEG_FRAME`。最后两项是快照 JSON 和测试 JPEG 的本地路径。重复发送静态测试帧只验证组窗和回执，事件命中应另用包含目标事件的连续证据验证。
+[会话入口](../../sglang_omni/serve/timeline_detection/service.py) · [组窗](../../sglang_omni/serve/timeline_detection/window.py) · [推理](../../sglang_omni/serve/timeline_detection/client_model.py) · [结果契约](../../framex_event_policy/windows.py)
+
+### 最小请求与预期回执（仅视频直连）
+
+设置 `TIMELINE_WS_URL`、`TIMELINE_TOKEN`、`TIMELINE_SNAPSHOT` 和 `JPEG_FRAME`。最后两项是快照 JSON 和测试 JPEG 的本地路径。预期 v3 握手回显发布 ID 和摘要，24 个包全部确认，返回 `video_only`、`audio_status=missing` 的完成窗口，最后收到 `session.closed`。静态帧样例允许 `events=[]`。
 
 ```python
 import asyncio
@@ -183,7 +198,7 @@ async def main():
             "model_id": "event-1115-v1-fp8", "prompt_snapshot": snapshot,
         }))
         ready = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
-        assert ready["type"] == "session.ready", ready
+        assert ready["type"] == "session.ready" and ready["contract_version"] == 3, ready
         assert ready["prompt_release_id"] == snapshot["release_id"]
         assert ready["prompt_bundle_sha256"] == snapshot["bundle_sha256"]
         for sequence, start_ms in enumerate(range(0, 12_000, 500), start=1):
@@ -200,10 +215,13 @@ async def main():
                 if event["type"] == "media.ack":
                     acked.add(event["sequence"])
                 elif event["type"] == "window.result":
-                    assert event["evidence_mode"] == "video_only", event
+                    assert event["status"] == "complete" and event["contract_version"] == 3, event
+                    assert event["evidence_mode"] == "video_only" and event["audio_status"] == "missing", event
+                    assert isinstance(event["events"], list), event
                     result = event
                 elif event["type"] == "error":
                     raise RuntimeError(event)
+            assert acked == set(range(1, 25)), acked
             await ws.send(json.dumps({"type": "session.close"}))
             while json.loads(await ws.recv())["type"] != "session.closed":
                 pass
@@ -240,11 +258,13 @@ Agent 直连 `WS /v1/action-recall`，同一路径的 JSON `POST` 可验证命�
 
 `mode="decision"` 额外支持 `language`、`turn_origin`、`channel_enabled` 和 `prohibited`，省略时分别为 `"zh-CN"`、`"user"`、`true` 和 `false`。调用模型时，服务要求生成两个 token，使用 `temperature=0`、`top_p=1`、`seed=0`。
 
-命名输入的 HTTP 文本探针需预先设置 `ACTION_HTTP_URL`、`ACTION_TOKEN`、`ACTION_SNAPSHOT`。地址填完整的 `http://<候选主机>:<端口>/v1/action-recall`，`ACTION_SNAPSHOT` 是快照 JSON 文件。
+### 最小请求与预期回执（HTTP 文本）
+
+设置 `ACTION_HTTP_URL`、`ACTION_TOKEN`、`ACTION_SNAPSHOT`。地址填完整的 `http://<候选主机>:<端口>/v1/action-recall`，`ACTION_SNAPSHOT` 是快照 JSON 文件。预期返回 Body 通道结果、候选 ID、动作结果和与请求一致的发布回执。样例允许 `execute` 或 `no_action`，实际动作取决于候选目录和模型输出。
 
 ```bash
+set -o pipefail
 jq -n --slurpfile snapshot "$ACTION_SNAPSHOT" '{
-  request_id: "action-demo-01",
   mode: "user_reaction",
   channel: "body",
   character_prompt: "自然地回应用户",
@@ -252,8 +272,14 @@ jq -n --slurpfile snapshot "$ACTION_SNAPSHOT" '{
   prompt_snapshot: $snapshot[0]
 }' | curl -fsS "$ACTION_HTTP_URL" \
   -H "Authorization: Bearer $ACTION_TOKEN" \
-  -H 'Content-Type: application/json' --data-binary @-
+  -H 'Content-Type: application/json' --data-binary @- |
+  jq -e --slurpfile snapshot "$ACTION_SNAPSHOT" '
+    select(.channel == "body" and (.outcome == "execute" or .outcome == "no_action"))
+    | select((.candidate_id | type) == "string" and (.candidate_id | length) > 0)
+    | select(.prompt_release_id == $snapshot[0].release_id and .prompt_bundle_sha256 == $snapshot[0].bundle_sha256)'
 ```
+
+### 带图 Worker v2 请求
 
 带图请求的 `payload` 如下。`decision` 格式的候选约束用服务目录的规范 ID。Body 未知上一动作时使用 `last_dispatched_action: null`。将示例里的 `prompt_snapshot` 空对象替换成完整快照。发完 `request.start` 和收到 `request.ready` 后，按通用 v2 头上传 JPEG，`kind="image"`、`evidence_role="user_camera"`。携带音频时用 `kind="audio"`、`evidence_role="user_audio"`。
 
@@ -294,6 +320,8 @@ jq -n --slurpfile snapshot "$ACTION_SNAPSHOT" '{
 | `outcome` | Body 为 `execute` 或 `no_action`，Expression 为 `apply` 或 `keep`。两个通道都可以返回 `unsupported`。结合 `occupies_channels` 使用 |
 | HTTP 错误 | Bearer 错误返回 `404`，请求体过大返回 `413`，输入或快照无效返回 `422` |
 | WS 错误 | 用 `request_id` 匹配 `error`。校验失败为 `invalid_request`，取消清理失败为 `cancel_failed` |
+
+鉴权失败先核对两端 Bearer。启动健康检查先看预热是否就绪，`422` 或 `invalid_request` 再核对候选 ID、通道、媒体标签和快照绑定。Body 的角色说话窗口若收到全静音音频，可能返回中性注视，`reason_code=silent_avatar_audio_safe_body`；低音量语音仍按正常推理处理。
 
 WS 成功结果封装在 `{"type":"response.completed","request_id":"...","response":{...}}`。以下是紧凑输出的示意，实际候选由已发布目录与模型结果决定。
 
@@ -356,6 +384,8 @@ async def main():
             assert completed["type"] == "response.completed" and completed["request_id"] == request_id, completed
             result = completed["response"]
             assert result["prompt_release_id"] == payload["prompt_snapshot"]["release_id"]
+            assert result["prompt_bundle_sha256"] == payload["prompt_snapshot"]["bundle_sha256"]
+            assert result["channel"] == payload["channel"] and result["candidate_id"], result
             print(result["outcome"], result["candidate_id"], result["code"])
 
 
@@ -382,7 +412,9 @@ Agent 从 Gateway 发 `stage=reply`，Gateway 使用 Worker WS `/v1/chat/complet
 
 上面是 Worker 在请求省略参数时使用的值。Agent 可按业务显式发送采样参数。下方示例的 `max_tokens=64` 用于限制探针生成长度。
 
-直连探针预先设置 `REPLY_HTTP_URL`，例如 `http://<候选主机>:<端口>/v1/chat/completions`。
+### 最小请求与预期回执（HTTP 流式）
+
+设置 `REPLY_HTTP_URL`，例如 `http://<候选主机>:<端口>/v1/chat/completions`。预期 HTTP 200、至少一个非空 `choices[0].delta.content`，最后收到 SSE 的 `data: [DONE]`。经 Gateway 调用时使用 [Gateway 探针](#gateway)。
 
 ```bash
 curl -fsSN "$REPLY_HTTP_URL" -H 'Content-Type: application/json' --data-binary @- <<'JSON'
@@ -430,7 +462,7 @@ JSON
 }
 ```
 
-校验失败读 HTTP `422` 或相应 WS 错误。排查流式回复分别记录请求 commit、第一条非空 `delta.content`、模型完成、首个 PCM 和浏览器起声。 [HTTP 与 WS 实现](../../sglang_omni/serve/openai_api.py) · [OpenAI 请求与结果结构](../../sglang_omni/serve/protocol.py)
+HTTP `422` 或 WS 校验错误先查模型名、消息和媒体格式。建连正常但没有正文时，先确认 Worker 直连是否有非空增量，再按 `request_id` 对照 Gateway 收发。已有文本但浏览器迟迟未起声时，分别记录请求 commit、第一条非空增量、模型完成、首个 PCM、RTC 发送和浏览器播放。 [HTTP 与 WS 实现](../../sglang_omni/serve/openai_api.py) · [OpenAI 请求与结果结构](../../sglang_omni/serve/protocol.py)
 
 ## Router
 
@@ -450,7 +482,9 @@ Agent 发 Gateway `stage=classifier`。上游 `WS /v1/task-classification/realti
 
 音频媒体对象包含字符串 `media_id`、`kind="audio"`、`encoding`、`checksum` 和整数毫秒 `start_ms`、`end_ms`。HTTP 在 `payload` 放原始字节。WS 按 v2 上传时填写 `evidence_role="user_audio"`。推荐使用 WAV，或用 `"pcm16"` 表示 16 kHz、单声道裸 PCM，由 Router 封装成 WAV。视频输入走需要多模态的后续阶段，路由请求本身只使用文本或原始用户音频。
 
-直连探针使用 `httpx`、`msgpack`。先设置 `ROUTER_HTTP_URL`、`ROUTER_TOKEN`、`ROUTER_SNAPSHOT`，其中快照是本地文件。
+### 最小请求与预期回执（Router v7）
+
+设置 `ROUTER_HTTP_URL`、`ROUTER_TOKEN`、`ROUTER_SNAPSHOT`。地址填完整的 `http://<候选主机>:<端口>/v1/task-classification`，快照是本地 JSON。用同一发布的提示词分别发送两条文本，问候应返回 `0`，查实时天气应返回 `1`。天气样例只验证路由判断。需要验证 `2`、`3` 时，分别使用只要求多模态理解、同时要求多模态理解和工具的用例，并按下表校验标志；Router 入口只发送文本或原始音频，实际图像交给被路由到的后续阶段。
 
 ```python
 import json
@@ -461,39 +495,36 @@ from uuid import uuid4
 import httpx
 import msgpack
 
-payload = {
-    "contract_version": 7,
-    "router_profile": "v1.0",
-    "request_id": uuid4().hex,
-    "session_id": "router-smoke",
-    "turn_id": "turn-1",
-    "identity_epoch": 1,
-    "input_revision": 1,
-    "text": "你好，请用一句话回复。",
-    "media": [],
-    "router_history": [],
-    "brain1_capabilities": "普通聊天和简单问答",
-    "brain2_capabilities": "查天气、搜索及其他外部工具",
-    "has_active_agent": False,
-    "pending_confirmation": False,
-    "follow_up_required": False,
-    "prompt_snapshot": json.loads(Path(os.environ["ROUTER_SNAPSHOT"]).read_text()),
+snapshot = json.loads(Path(os.environ["ROUTER_SNAPSHOT"]).read_text())
+headers = {
+    "Authorization": f"Bearer {os.environ['ROUTER_TOKEN']}",
+    "Content-Type": "application/msgpack",
 }
-response = httpx.post(
-    os.environ["ROUTER_HTTP_URL"],
-    headers={
-        "Authorization": f"Bearer {os.environ['ROUTER_TOKEN']}",
-        "Content-Type": "application/msgpack",
-    },
-    content=msgpack.packb(payload, use_bin_type=True),
-    timeout=30,
-    trust_env=False,
+cases = (
+    ("普通问候", "你好，请用一句话回复。", 0, False),
+    ("工具请求", "查一下明天北京天气，需要带伞吗？", 1, True),
 )
-response.raise_for_status()
-result = response.json()
-assert result["contract_version"] == 7
-assert result["request_id"] == payload["request_id"]
-print(result["route_code"], result["needs_mcp"], result["needs_multimodal"])
+with httpx.Client(timeout=30, trust_env=False) as client:
+    for label, text, code, needs_mcp in cases:
+        request_id = uuid4().hex
+        payload = {
+            "contract_version": 7, "router_profile": "v1.0",
+            "request_id": request_id, "session_id": f"router-smoke-{request_id}",
+            "turn_id": "turn-1", "identity_epoch": 1, "input_revision": 1,
+            "text": text, "media": [], "router_history": [],
+            "brain1_capabilities": "普通聊天和简单问答",
+            "brain2_capabilities": "查天气、搜索及其他外部工具",
+            "has_active_agent": False, "pending_confirmation": False,
+            "follow_up_required": False, "prompt_snapshot": snapshot,
+        }
+        response = client.post(os.environ["ROUTER_HTTP_URL"], headers=headers,
+                               content=msgpack.packb(payload, use_bin_type=True))
+        response.raise_for_status()
+        result = response.json()
+        assert result["contract_version"] == 7 and result["request_id"] == request_id, result
+        assert result["route_code"] == code, (label, result)
+        assert result["needs_mcp"] is needs_mcp and result["needs_multimodal"] is False, (label, result)
+        print(label, request_id, result["route_code"], result["needs_mcp"], result["needs_multimodal"])
 ```
 
 ### 内部处理
@@ -536,7 +567,7 @@ HTTP 直接返回 JSON。WS 返回 `type="response.completed"`，其中 `respons
 }
 ```
 
-HTTP 的 `400` 表示 MessagePack 解析失败，`413` 表示报文超限，`422` 表示输入无法通过校验，`502` 可表示模型输出了非法路由码。WS 以 `error` 报错，随后关闭该 Worker 请求连接。 [接口和解析](../../sglang_omni/serve/task_classification/service.py) · [模型输入](../../sglang_omni/serve/task_classification/client_model.py) · [路由转换](../../sglang_omni/serve/task_classification/pipeline.py) · [staging 启动入口](../../deploy/staging_router_frontend.py)
+HTTP `400` 查 MessagePack 编码，`413` 查报文上限，`422` 查 v7 请求和提示词绑定。若返回 `502` 或分类超时，对照 `18216` 和 `18205` 的请求日志，确认是非法分类码、共享 Worker 排队还是上游调用失败。若直连正常、经 Gateway 失败，查 `classifier` 上游地址及 Bearer。WS 失败时按 `request_id` 读取 `error`。 [接口和解析](../../sglang_omni/serve/task_classification/service.py) · [模型输入](../../sglang_omni/serve/task_classification/client_model.py) · [路由转换](../../sglang_omni/serve/task_classification/pipeline.py) · [staging 启动入口](../../deploy/staging_router_frontend.py)
 
 ## Gateway
 
@@ -557,9 +588,11 @@ Agent 连接 `WS /v1/inference-session`。首包 `session.open` 带 `contract_ve
 
 Gateway 按会话缓存媒体并校验长度、SHA-256、时间区间及角色。随后根据 `stage` 选择上游，把引用转换为 Worker v2 的媒体上传，待每个 ACK 后提交请求。Gateway 逐条转发上游阶段结果，阶段超时和取消按请求处理。Router 与 Reply 分享一个 Reply Worker 调度池。动作和事件的 staging 主入口见上文。
 
-Gateway 默认每会话缓存最多 `64` 个媒体项、`128 MiB`，单项上限 `32 MiB`。从 CLI 启动时，阶段超时默认 `60 秒`，staging 显式使用 `90 秒`。连接收包空闲超时为 `300 秒`。 [启动参数与部署值](staging_omni_handoff.md#常用服务启动参数)
+Gateway 默认每会话缓存最多 `64` 个媒体项、`128 MiB`，单项上限 `32 MiB`。从 CLI 启动时，阶段超时默认 `60 秒`，staging 显式使用 `90 秒`。连接收包空闲超时为 `300 秒`。`/ready` 报告已配置的上游，实际工作状态以对应阶段的请求回执为准。 [启动参数与部署值](staging_omni_handoff.md#常用服务启动参数)
 
-以下例子走实际的 Gateway Reply 接法。使用 `websockets`，`GATEWAY_WS_URL` 填候选的完整 WS 地址。
+### 最小请求与预期回执（文本阶段）
+
+`GATEWAY_WS_URL` 填候选的完整 WS 地址，例如 `ws://127.0.0.1:19213/v1/inference-session`。预期收到 `session.ready`（v4）、同请求的正文增量和 `stage.completed`。完成时累积正文必须非空。
 
 ```python
 import asyncio
@@ -576,7 +609,8 @@ async def main():
         await ws.send(json.dumps({
             "type": "session.open", "contract_version": 4, "session_id": uuid4().hex,
         }))
-        assert json.loads(await ws.recv())["type"] == "session.ready"
+        ready = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
+        assert ready["type"] == "session.ready" and ready["contract_version"] == 4, ready
         await ws.send(json.dumps({
             "type": "stage.request", "stage": "reply", "request_id": request_id,
             "media_refs": [],
@@ -586,26 +620,91 @@ async def main():
                 "stream": True, "modalities": ["text"], "max_tokens": 64,
             },
         }))
-        while True:
-            event = json.loads(await asyncio.wait_for(ws.recv(), timeout=30))
-            if event.get("request_id") != request_id:
-                continue
-            if event["type"] == "stage.error":
-                raise RuntimeError(event)
-            if event["type"] == "stage.delta":
-                for choice in event["response"].get("choices", []):
-                    print(choice.get("delta", {}).get("content") or "", end="")
-            if event["type"] == "stage.completed":
-                break
+        chunks = []
+        async with asyncio.timeout(30):
+            while True:
+                event = json.loads(await ws.recv())
+                if event.get("request_id") != request_id:
+                    continue
+                if event["type"] in {"stage.error", "stage.cancelled"}:
+                    raise RuntimeError(event)
+                if event["type"] == "stage.delta":
+                    for choice in event["response"].get("choices", []):
+                        delta = choice.get("delta", {}).get("content")
+                        if delta:
+                            chunks.append(delta)
+                if event["type"] == "stage.completed":
+                    break
+        text = "".join(chunks).strip()
+        assert text, f"{request_id}: stage.completed without non-empty reply text"
+        print(request_id, text)
         await ws.send(json.dumps({"type": "session.close"}))
 
 
 asyncio.run(main())
 ```
 
-Gateway 的语音阶段连接外部 TTS。单次合成使用 `speech.request`，带独立 `request_id`、`text`、`voice`、`instruction`。Agent 可以逐请求传入说话风格，例如「放慢语速，轻声安抚」。Gateway 将后三项分别写入 TTS 的 `text`、`speaker_id`、`instruct`。Agent 直连自建 CosyVoice 时使用固定的 `instruct2` 模式和「自然地说」指令。
+### 最小请求与预期回执（语音阶段）
 
-语音返回 `speech.audio.delta`，包含 `seq`、base64 `delta`，音频元数据为 PCM16LE、24 kHz、单声道。完成消息 `speech.audio.done` 提供 `audio_bytes` 和 `chunk_count`。使用 `/live`、`/ready`、`/health` 预检进程和配置，再逐项跑协议请求。 [Gateway 实现](../../sglang_omni/serve/inference_gateway/app.py) · [TTS 客户端](../../sglang_omni/serve/inference_gateway/speech_synthesis.py)
+Gateway 的语音阶段连接外部 TTS。单次合成使用 `speech.request`，带独立 `request_id`、`text`、`voice`、`instruction`。Agent 可以逐请求设置说话风格，Gateway 将后三项分别写入 TTS 的 `text`、`speaker_id`、`instruct`。Agent 直连自建 CosyVoice 时使用固定的 `instruct2` 模式和「自然地说」指令。
+
+设置同一个 `GATEWAY_WS_URL` 和 `TTS_VOICE`，后者填候选 TTS 中已注册的音色 ID。先等 `speech.accepted`，然后收到同请求的 `speech.audio.delta`，`seq` 从 0 递增；完成回执 `speech.audio.done` 的字节数和分块数应与实际 PCM 一致。
+
+```python
+import asyncio
+import base64
+import json
+import os
+from uuid import uuid4
+
+from websockets.asyncio.client import connect
+
+
+async def main():
+    request_id = uuid4().hex
+    expected_audio = {"format": "pcm16le", "sample_rate_hz": 24000, "channels": 1}
+    async with connect(os.environ["GATEWAY_WS_URL"], proxy=None) as ws:
+        await ws.send(json.dumps({"type": "session.open", "contract_version": 4, "session_id": uuid4().hex}))
+        ready = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
+        assert ready["type"] == "session.ready" and ready["contract_version"] == 4, ready
+        await ws.send(json.dumps({
+            "type": "speech.request", "request_id": request_id, "text": "你好，这是语音验收。",
+            "voice": os.environ["TTS_VOICE"], "instruction": "请放慢语速，清晰地说。",
+        }, ensure_ascii=False))
+        accepted = False
+        audio_bytes = chunk_count = 0
+        async with asyncio.timeout(65):
+            while True:
+                event = json.loads(await ws.recv())
+                if event.get("request_id") != request_id:
+                    continue
+                kind = event["type"]
+                if kind in {"speech.error", "speech.cancelled", "stage.error", "error"}:
+                    raise RuntimeError(event)
+                if kind == "speech.accepted":
+                    accepted = True
+                elif kind == "speech.audio.delta":
+                    assert accepted and event["seq"] == chunk_count and event["audio"] == expected_audio, event
+                    chunk = base64.b64decode(event["delta"], validate=True)
+                    assert chunk and len(chunk) % 2 == 0, event
+                    audio_bytes += len(chunk)
+                    chunk_count += 1
+                elif kind == "speech.audio.done":
+                    assert accepted and chunk_count > 0 and event["audio"] == expected_audio, event
+                    assert event["seq"] == chunk_count - 1 and event["chunk_count"] == chunk_count, event
+                    assert event["audio_bytes"] == audio_bytes, (
+                        f"{request_id}: PCM byte count mismatch, received {audio_bytes}, "
+                        f"completion reported {event['audio_bytes']}"
+                    )
+                    break
+        print(request_id, chunk_count, audio_bytes)
+        await ws.send(json.dumps({"type": "session.close"}))
+
+
+asyncio.run(main())
+```
+
+建连失败先查私网监听和 v4 握手。`stage.error` 按 `request_id`、`stage` 和错误码查对应上游；`unknown_media_ref` 核对上传 ACK、会话范围及缓存是否已淘汰。`speech.error` 先核对 TTS 地址、凭据、音色和超时，再对照 TTS HTTP 日志。PCM 已回传时，浏览器未起声应继续检查 RTC 和播放端。 [Gateway 实现](../../sglang_omni/serve/inference_gateway/app.py) · [TTS 客户端](../../sglang_omni/serve/inference_gateway/speech_synthesis.py)
 
 ## Task Brain
 
@@ -628,14 +727,15 @@ Worker 默认允许 `2` 个运行请求、`32` 个等待请求，HTTP 请求体�
 
 Worker 校验格式并获取执行槽，将消息和 JSON Schema 交给 Thinker，模型依据约束生成结果，再由 Agent 做任务状态、权限、工具参数和结果校验。Task Brain 运行在独立 GPU，staging 发布的 Thinker 补丁让带 grammar 的批次走同步采样，完整挂载见 [部署交接](staging_omni_handoff.md)。 [实现](../../sglang_omni/serve/task_brain/service.py) · [结构化输出解析](../../sglang_omni/serve/structured_output.py)
 
-### 结构化输出探针
+### 最小请求与预期回执（结构化输出）
 
-预先设置 `BRAIN_HTTP_URL` 和 `BRAIN_TOKEN`。此示例在候选宿主机直连，验证结构化生成。真实工具执行使用 Agent 提供的 schema、权限和任务状态。
+设置 `BRAIN_HTTP_URL` 和 `BRAIN_TOKEN`。同机候选的 URL 形如 `http://127.0.0.1:19247/brain/v1/chat/completions`。预期 HTTP 200，`choices[0].message.content` 可解析为 JSON，且城市为北京。真实工具执行和最终回复需再跑一条 Agent 任务。
 
 ```bash
+set -o pipefail
 curl -fsS "$BRAIN_HTTP_URL" \
   -H "Authorization: Bearer $BRAIN_TOKEN" \
-  -H 'Content-Type: application/json' --data-binary @- <<'JSON'
+  -H 'Content-Type: application/json' --data-binary @- <<'JSON' | jq -e '.choices[0].message.content | fromjson | select(.city == "北京" or .city == "北京市")'
 {
   "model": "qwen3-omni-gpu3-task-decision",
   "messages": [
@@ -662,4 +762,4 @@ curl -fsS "$BRAIN_HTTP_URL" \
 JSON
 ```
 
-期望 `choices[0].message.content` 是可解析的 JSON 字符串，例如 `{"city":"北京"}`。
+认证失败先核对 Brain 和 Gateway 使用的 Bearer。HTTP `429` 或 `overloaded` 查 `/brain/health` 的执行和排队状态；JSON Schema 或生成失败时核对 runner、模型和 Agent 传入的 schema。结构化计划正确但没有最终回答时，接着查 Agent 的工具权限、真实执行结果和 Reply 的文本交付回执。
