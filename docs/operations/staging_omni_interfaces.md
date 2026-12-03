@@ -499,7 +499,7 @@ print(result["route_code"], result["needs_mcp"], result["needs_multimodal"])
 ### 内部处理
 
 1. CPU 前端校验 v7、profile、请求版本和快照。将本轮输入、历史、状态、MCP 范围和多模态范围组装为模型提示。原始音频模式附带一段音频。
-2. staging 前端通过 HTTP 调用 Reply Worker `18205/v1/chat/completions`，按温度 0 和最多 1 个新 token 生成分类码。
+2. staging 的 CPU 前端 `18216` 通过 HTTP 调用 Reply Worker `18205/v1/chat/completions`，按温度 0 和最多 1 个新 token 生成分类码。前端启动参数 `--brain-url` 指向该 Reply 接口；Task Brain `18247` 由 Gateway 的 `stage=brain` 单独调用。
 3. 路由层严格校验分类码，再派生能力标志和下一步路由。Agent 使用结果决定是否进入 Task Brain 或直接回复。
 
 ### 输出和错误

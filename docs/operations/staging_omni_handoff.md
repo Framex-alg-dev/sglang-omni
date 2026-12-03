@@ -1,25 +1,29 @@
 # Staging Omni 部署交接
 
-本页以 2026-12-02 核对的 staging Agent（`42000`，`053fd5cc0`）和 8 号机 Omni（`10.199.0.9`）为基线。部署时分别固定运行时代码、镜像、权重、配置、动作目录和 Knowledge 发布。按清单记录每项版本及摘要。
+本页记录 2026-12-03 核对的 8 号机 Omni（`10.199.0.9`）运行状态，Agent 接入以 staging `42000` 为基线。部署时分别固定运行时代码、镜像、权重、配置、动作目录和 Knowledge 发布。按清单记录每项版本及摘要。
 
 ## 调用关系和运行版本
 
 | 服务 | Staging 调用路径 | 运行版本及资源 |
 | --- | --- | --- |
-| 事件 Timeline | Agent → `18218/v1/timeline`，直连 WS v3 | `ab9f01d1`，Event1115 FP8，GPU4 |
-| 动作 Action Recall | Agent → `18249/v1/action-recall`，直连 WS v2 | `42d935b5`，R14 RetBlend50 FP8，GPU2 |
-| 回复 Reply | Agent → Gateway `stage=reply` → `18205/v1/chat/completions/realtime` | `ab9f01d1`，Qwen3-Omni FP8，GPU1 |
-| 路由 Router | Agent → Gateway `stage=classifier` → `18216/v1/task-classification/realtime` | `ab9f01d1`，CPU 前端，v7 / `v1.0`，推理走 Reply 的 `18205/v1/chat/completions` |
-| Gateway | Agent → `18213/v1/inference-session`，WS v4 | CPU，发布标签 `261fae4`，实际为 `ab9f01d1` 基线叠加 Gateway 文件 |
+| 事件 Timeline | Agent → `18218/v1/timeline`，直连 WS v3 | `30e8226f`，Event1115 FP8，GPU4 |
+| 动作 Action Recall | Agent → `18249/v1/action-recall`，直连 WS v2 | `30e8226f`，R14 RetBlend50 FP8，GPU2 |
+| 回复 Reply | Agent → Gateway `stage=reply` → `18205/v1/chat/completions/realtime` | `30e8226f`，`reply` 角色，Qwen3-Omni FP8，GPU1 |
+| 路由 Router | Agent → Gateway `stage=classifier` → `18216/v1/task-classification/realtime` | `30e8226f`，CPU 前端，v7 / `v1.0`，推理走 Reply 的 `18205/v1/chat/completions` |
+| Gateway | Agent → `18213/v1/inference-session`，WS v4 | `30e8226f`，CPU，只监听 `10.199.0.9:18213` |
 | Task Brain | Gateway `stage=brain` → `127.0.0.1:18247/brain/v1/chat/completions/realtime` | GPU7，`ab9f01d1` 基线叠加 staging 专用 Thinker runner，和 Gateway 同宿主机 |
 
 Staging 同一会话的 Router、Task Brain 和 Reply 复用一条 Gateway WebSocket。Action Recall 和 Timeline 用各自的连接。Gateway 也配置了动作上游，Agent 的日常动作召回走上表直连路径。Router 和 Reply 共享 `18205` 的推理资源。Gateway 的语音上游是外部 TTS `http://10.199.0.5:60001/v1/tts/stream`，切换 Omni 时保留相应的声音及授权配置。
 
-`dev/genesis2.0` 的 `3a3ca25e` 含 Recall 请求取消和清理回执。上表是容器实际挂载，下一次从 Git 发布时应按候选版本重新验收。 [Omni PR #22](https://github.com/Framex-alg-dev/sglang-omni/pull/22)
+Action、Timeline、Reply、Router 和 Gateway 使用同一份 `dev/genesis2.0` 运行时 `30e8226f`。Task Brain 按上表独立恢复。 [Omni PR #22](https://github.com/Framex-alg-dev/sglang-omni/pull/22)
+
+### Router CPU 前端和 Task Brain
+
+`18216` 是 staging 当前的 Router v7 服务入口。CPU 前端接收分类请求和提示词快照，将模型请求发给 `18205`，再把 `0–3` 转成路由和能力标志。启动脚本已在 Git，运行文件与 `deploy/staging_router_frontend.py` 相同。脚本参数 `--brain-url` 在 staging 实际指向 Reply HTTP `18205/v1/chat/completions`。若以后把该服务的职责迁入 Agent，验收 v7 请求、分类映射、超时降级和 Gateway 切流后再下线 `18216`。 [Router 启动入口](../../deploy/staging_router_frontend.py)
 
 Task Brain 为 Agent 规划工具任务的下一步。例如 Router 判定天气查询需要 MCP 后，Task Brain 生成工具名和参数，Agent 校验并执行，Reply 根据结果生成用户看到的回答。
 
-Task Brain 的 API、鉴权和并发控制已有 Git 实现，由 `decision-services` 角色挂载到 `/brain`。Staging 的 `18247` 另外从 `/home/ubuntu/task-brain-gpu7/` 挂载发布配置和 `thinker_model_runner.py`。相比本分支，该 runner 对带 grammar 的请求关闭解码 lookahead，保留 GPU 批处理。复现当前 staging 行为需要带上这份覆盖文件。 [Task Brain API](../../sglang_omni/serve/task_brain/service.py) · [服务启动入口](../../sglang_omni/serve/launcher.py)
+Task Brain 的 API、鉴权和并发控制已有 Git 实现，由 `decision-services` 角色挂载到 `/brain`。Staging 的 `18247` 另外从 `/home/ubuntu/task-brain-gpu7/` 挂载 `decision.yaml` 和 `thinker_model_runner.py`。该 runner 对带 grammar 的请求关闭解码 lookahead，保留 GPU 批处理。交接时把这两份文件和权重作为有版本的发布资产交付，按下文核对 runner 摘要，在候选环境验收 Agent 实际使用的任务 schema、工具执行和结果回传。 [Task Brain API](../../sglang_omni/serve/task_brain/service.py) · [服务启动入口](../../sglang_omni/serve/launcher.py)
 
 ### 模型权重路径
 
@@ -82,13 +86,13 @@ Reply 由 Agent 组装人设、规则和对话上下文，随 `messages` 下发�
 
 ### 代码和配置版本
 
-恢复当前 staging 时，使用原运行时和原私有配置。按本文部署新版时，`REVISION` 使用已包含下列三项变更的提交。
+恢复当前 staging 时，使用上表的运行时和保存的私有配置。按本文复现该发布时，`REVISION` 固定为 `30e8226f`，Task Brain 继续使用其独立的运行时和发布资产。
 
-| 服务 | 当前 staging 恢复配置 | 新版部署配置 |
-| --- | --- | --- |
-| Reply | `SGLANG_OMNI_SERVICE_ROLE=openai` | `SGLANG_OMNI_SERVICE_ROLE=reply`。保留预热和 HTTP、WebSocket completions |
-| Gateway | 沿用原发布的上游配置 | 省略旧 `SGLANG_OMNI_GATEWAY_PERFORMANCE_URL`，保留 Reply、Router、Brain、Recall 和 TTS 上游。旧运行时在省略该变量时仍会补回旧上游 |
-| Timeline | 显式配置 `direct-1115-v1` 和 `500` ms | 两项都可以省略，默认即为 `direct-1115-v1` 和 `500` ms。相同的显式配置也可继续使用 |
+| 服务 | 当前 staging 部署配置 |
+| --- | --- |
+| Reply | `SGLANG_OMNI_SERVICE_ROLE=reply`。保留预热和 HTTP、WebSocket completions |
+| Gateway | 保留 Reply、Router、Brain、Recall 和 TTS 上游，已移除 `SGLANG_OMNI_GATEWAY_PERFORMANCE_URL` |
+| Timeline | 显式配置 `direct-1115-v1` 和 `500` ms。`30e8226f` 的默认值与此一致 |
 
 ### 8 号机原样恢复
 
@@ -101,7 +105,7 @@ sudo ./start.py check
 # 角色：action、event、reply、router、gateway、uploader
 ```
 
-`private/<服务>.env` 保存私有环境，`private/<服务>.json` 保存容器启动规格，文件权限 `0600`。从 Git 升级需要新的只读运行时，并用新容器规格重建。原容器的 `restart` 会沿用其原挂载和环境。保留旧规格和运行时便于回滚。Task Brain 的原始规格在 `staging-startup/task-brain-gpu7-cutover/state.json`，单独管理。
+`private/<服务>.env` 保存私有环境，`private/<服务>.json` 保存容器启动规格，文件权限 `0600`。从 Git 升级需要新的只读运行时，并用新容器规格重建。原容器的 `restart` 会沿用其原挂载和环境。保留旧规格和运行时便于回滚。当前 Event 和 Reply 的并发配置分别来自 `release-30e8226-event-limit1/timeline-1115.yaml` 和 `release-ab9f01d1-reply-limit4/reply.yaml`，都位于 `staging-startup`。Task Brain 的原始规格在 `staging-startup/task-brain-gpu7-cutover/state.json`，单独管理。
 
 ### 新机器部署
 
@@ -153,17 +157,17 @@ git rev-parse "$REVISION" > "$RUNTIME/REVISION"
 | Router | 以只读方式提供 `deploy/staging_router_frontend.py`。CPU 容器设置 Router 入站 token，并指向 Reply 的 HTTP completions |
 | Gateway | CPU 容器按下面的配置设置监听、上游地址和对端凭据 |
 
-复制 YAML 到候选发布目录，再按下节调整并发值。`model_path` 保持为容器路径 `/model`。Timeline 的 `model-release-1115.json` 与权重目录成套交付。保留文件字节内容，启动器会校验清单 SHA-256 和模型资产。Task Brain 的 runner 覆盖文件来自已运行实例，现有文件的 SHA-256 是 `3c8e258084c5b1332cd1794609a396ec979c9224f75d4fe4a252fd3ec1c1ef64`。
+复制 YAML 到候选发布目录，再按下节调整并发值。`model_path` 保持为容器路径 `/model`。Timeline 的 `model-release-1115.json` 与权重目录成套交付。保留文件字节内容，启动器会校验清单 SHA-256 和模型资产。Task Brain 当前挂载的 `decision.yaml` 摘要为 `c3396ed3c9c25ad65fd4b9bb0aa6aec6cf3ed008dec7e5ac90d7325d64e0aea7`，`thinker_model_runner.py` 摘要为 `3c8e258084c5b1332cd1794609a396ec979c9224f75d4fe4a252fd3ec1c1ef64`，两者均为 SHA-256。
 
 #### 模型并发上限
 
 在新部署的三份发布 YAML 中设置 `runtime_overrides.thinker.server_args_overrides.max_running_requests`。此值限制每个 Worker 的 Thinker 同时运行的请求数。Router 经 Reply Worker 做推理，也占用 Reply 的调度额度。
 
-| Worker | Infra 部署上限 | staging 当前挂载配置 |
+| Worker | Infra 隔离验收基线 | staging 当前运行配置 |
 | --- | ---: | ---: |
 | Action Recall | 2 | 2 |
-| Timeline Event | 1 | 4 |
-| Reply | 1 | 32 |
+| Timeline Event | 1 | 1 |
+| Reply | 1 | 4 |
 
 Reply 的 `32` 随 2026-09-20 拆分 Reply Worker 引入，原注释说明当时为两条会话和内部验证请求留余量。 [原 Reply 配置](../../deploy/config_reply_gpu.yaml)
 
@@ -309,7 +313,7 @@ Gateway 的 `/ready` 和 v4 `session.ready` 公布 `classifier`、`brain`、`rep
 ### 发布顺序和切流
 
 1. 确认目标 Knowledge 三个 active 可由 Agent 读取，核对发布 ID 和摘要，并对齐 Timeline 码本与 Agent 白名单、Action 候选目录与 pair token map。
-2. 按上表配置 Action 2、Timeline 1、Reply 1，启动 Reply、Action、Timeline、Task Brain。等模型加载和 Action 预热完成。Action 保留 `chunked_prefill_size=8192`、Radix 缓存和 `SGLANG_OMNI_SCOPED_RADIX_CACHE=1`。
+2. 复现当前 staging 时，配置 Action 2、Timeline 1、Reply 4。按 Infra 隔离验收基线测试时 Reply 用 1，并检查 Router 和 Reply 共享单槽的排队时间。启动 Reply、Action、Timeline 和 Task Brain，等模型加载和 Action 预热完成。Action 保留 `chunked_prefill_size=8192`、Radix 缓存和 `SGLANG_OMNI_SCOPED_RADIX_CACHE=1`。
 3. Reply HTTP 推理可用后启动 Router，确认真实请求返回合法 v7 路由结果。各上游就绪后启动 Gateway，使用候选 Agent 验证。
 4. 新会话切候选。存量会话保留原 Gateway、Timeline 连接和对应上游。确认旧实例无存量会话和在途任务后回收。同端口重建须先排空受影响会话。失败时将新会话入口恢复到旧 profile，并保留旧模型、配置及 Knowledge 发布绑定。
 
@@ -342,12 +346,20 @@ curl -fsS -H "Authorization: Bearer $BRAIN_TOKEN" http://127.0.0.1:18247/brain/h
 | Timeline | v3 发布摘要一致；有音视频和仅有视频能产出窗口；白名单事件触发预期 Sensor，固定动作和音频同任务交付 | 首帧 ACK、首个窗口、命中返回、Agent 投递 |
 | Reply | 同一输入经 Gateway 出文本首包并完整结束；语音样例浏览器实际起声 | 文本首包、TTS 首个 PCM、RTC 发出、浏览器起声 |
 | Router / Gateway | 普通与需工具输入走预期分支；Router/Brain 正在处理时 Reply 可完成；慢或断开时独立会话按 Agent 的降级策略完成建连和回复 | Router 时间、Gateway 接收及转发时间、Reply 首包、失败和降级计数 |
+| Task Brain | 经 Gateway 返回符合 Agent 任务 schema 的计划。Agent 通过权限校验后执行工具，并将结果交给 Reply | Brain 排队、结构化生成、工具执行、结果返回 |
 
 用 `root_session_id`、`turn_id`、`request_id` 关联服务日志，动作双路用 `action_batch_id` 聚合。报告固定镜像、权重、输入、并发、预热状态、样本量及 P50/P95，分开记录冷请求、暖请求和故障场景。
 
+### 当前 staging 验收记录
+
+- 2026-12-02 切换 Action、Timeline 到 `30e8226f`。动作 R14 预热、带图取消、纯音频降级和 12 个清理确认通过。Timeline 在并发 1 下通过 v3 握手，音视频和纯视频均产出检测窗口。
+- 2026-12-02 将 Reply 调到并发 4，保留 `ab9f01d1` 和原权重。Router v7 分类码 `0`、`1` 通过，Gateway 流式文本正常完成，单次样例首增量约 73 ms。
+- 2026-12-03 在 staging 经 Gateway 验证工具路由返回 `route_code=1`，Task Brain 按样例 JSON Schema 返回 `{"city":"北京"}`，该次阶段约 116 ms。实际 Agent 工具执行和工具结果进入最终回复仍按切流验收项确认。
+- 2026-12-03 等相关端口连接清空后，按 Reply、Router、Gateway 的顺序切到 `30e8226f`。Reply 保持并发 4，预热完成；Router 普通对话和工具分类分别返回 `0`、`1`；Gateway 在私网 `18213` 完成 v4 握手和流式回复，并经原 Task Brain 返回符合样例 JSON Schema 的结果。三个旧容器保留供回滚。
+
 ### 2026-12-02 隔离部署记录
 
-在 15 号机用 GPU 0、2、3 和回环备用端口启动 `3a3ca25e`。本轮按 staging YAML 的并发值 Action 2、Timeline 4、Reply 32 复现，Router 启动脚本与 staging 运行文件字节一致。验收使用预置的真实模型资产、测试提示词和临时凭据。
+在 15 号机用 GPU 0、2、3 和回环备用端口启动 `3a3ca25e`。本轮按切换前的 staging 旧并发值 Action 2、Timeline 4、Reply 32 复现，Router 启动脚本与 staging 运行文件字节一致。验收使用预置的真实模型资产、测试提示词和临时凭据。
 
 | 项目 | 结果 |
 | --- | --- |
