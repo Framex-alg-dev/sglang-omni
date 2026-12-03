@@ -30,8 +30,21 @@ python scripts/prepare_omni_cls.py --targets /private-deploy/targets.json > /pri
 仅采 `app.log`，由 LogListener 跟踪轮转后的 inode；不要同时匹配 `app.log.*` 导致重复。
 默认从部署后增量采集（Backtracking=0），需要历史回填时单独决定范围。
 
-键值索引不分词并开启统计：request_id、root_session_id、turn_id、trace_id、service、env、version、level、event、logger、host、user_id、space_id、character_id、voice_id、agent_session_id、gateway_session_id、dh_session_id、rtc_channel_id、provider_request_id、idempotency_key、peer、route、error_type。
-数值索引：status、duration_ms。全文分词：message、error_message。
+键值索引不分词并开启统计，包括 request_id、root_session_id、turn_id、trace_id、service、env、version、level、event、logger、host、user_id、space_id、character_id、voice_id、agent_session_id、gateway_session_id、dh_session_id、rtc_channel_id、provider_request_id、idempotency_key、peer、route、error_type、component、stage、operation、operation_id、phase、reason、reason_code、cancel_reason。
+数值索引包含 status、duration_ms、close_code、dropped_count、suppressed_since_last_report。全文字段 message 和 error_message 启用分词。
+
+升级时更新使用 `inference.completed` 统计事件窗口的查询。模型调用结果按
+`operation=timeline_model_call` 和 `operation_id` 统计，成功发送的窗口看
+`timeline.window.sent`。查询跨版本数据时，旧窗口使用
+`event=inference.completed AND operation=timeline_window`。
+
+Reply 主题里的 Gateway 调用带 `component=inference_gateway`。按 `stage`、`peer` 和
+`operation_id` 对齐 Worker 终态，`upstream_logged_failure=true` 表示 Reply 已记录终态错误。
+Gateway 的已知主动取消使用 INFO 和状态 499。Timeline 握手及媒体拒绝按 `phase` 和
+`reason_code` 聚合，握手尚未产生轮次时用连接请求 ID 查询。
+
+`artifact.archive.dropped` 每条代表同一 stage 和 reason 的一批丢弃，新日志累加
+`dropped_count`，历史日志每条计 1。记录里的链路 ID 对应这一批的一个样本。
 
 ## LogListener 与密钥
 

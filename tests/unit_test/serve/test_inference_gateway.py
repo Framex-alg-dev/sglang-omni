@@ -3,11 +3,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 from types import SimpleNamespace
 
 import pytest
 
 from fastapi.testclient import TestClient
+from websockets.exceptions import ConnectionClosedError
+from websockets.frames import Close
 from sglang_omni.utils.framex_service_logs import current_service_log_context
 
 from sglang_omni.serve.inference_gateway import app as gateway_module
@@ -21,6 +24,7 @@ from sglang_omni.serve.inference_gateway.speech_synthesis import (
     GatewaySpeechConfig,
 )
 from sglang_omni.serve.embedded_tts import EmbeddedTTSConfig
+from sglang_omni.serve.streaming_request import REPLY_FAILURE_LOGGED_CLOSE_REASON
 
 
 class _Upstream:
@@ -140,6 +144,82 @@ def test_stage_failures_are_classified_by_recovery_semantics() -> None:
         "stage_execution_failed",
         False,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "status", "level"),
+    [
+        (REPLY_FAILURE_LOGGED_CLOSE_REASON, 502, logging.WARNING),
+        ("", 502, logging.ERROR),
+        (None, 504, logging.ERROR),
+    ],
+)
+async def test_gateway_keeps_unattributed_dependency_failures_at_error(
+    monkeypatch, reason, status, level,
+) -> None:
+    sent = []
+    events = []
+
+    async def send_json(message):
+        sent.append(message)
+
+    async def forward(*args):
+        if reason is None:
+            await asyncio.Event().wait()
+        raise ConnectionClosedError(Close(1011, reason), None)
+
+    config = _config(request_timeout_seconds=0.01)
+    session = gateway_module._Session(SimpleNamespace(send_json=send_json), config)
+    monkeypatch.setattr(session, "_forward_stage", forward)
+    monkeypatch.setattr(gateway_module, "emit_service_event", lambda *args, **fields: events.append((args, fields)))
+    try:
+        await session._run_stage_with_context("operation-1", "reply", {}, (), None)
+    finally:
+        await session.close()
+
+    assert sent[-1]["type"] == "stage.error"
+    dependency, = [fields for (_, name), fields in events if name == "dependency.call"]
+    assert dependency["status"] == status
+    assert dependency["level"] == level
+    assert dependency["component"] == "inference_gateway"
+    assert dependency["stage"] == "reply"
+    assert dependency["operation_id"] == "operation-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("agent_requested", "level"), [(True, logging.INFO), (False, logging.WARNING)])
+async def test_gateway_classifies_cancel_by_origin(monkeypatch, agent_requested, level):
+    sent = []
+    events = []
+    started = asyncio.Event()
+
+    async def send_json(message):
+        sent.append(message)
+
+    async def forward(*args):
+        started.set()
+        await asyncio.Event().wait()
+
+    session = gateway_module._Session(SimpleNamespace(send_json=send_json), _config())
+    monkeypatch.setattr(session, "_forward_stage", forward)
+    monkeypatch.setattr(gateway_module, "emit_service_event", lambda *args, **fields: events.append((args, fields)))
+    task = asyncio.create_task(session._run_stage_with_context("operation-1", "reply", {}, (), None))
+    session.tasks["operation-1"] = task
+    await asyncio.wait_for(started.wait(), 2)
+    if agent_requested:
+        await session._cancel_stage("operation-1")
+    else:
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await session.close()
+
+    assert sent == [{"type": "stage.cancelled", "request_id": "operation-1"}]
+    dependency, = [fields for (_, name), fields in events if name == "dependency.call"]
+    assert dependency["status"] == 499
+    assert dependency["level"] == level
+    assert dependency["cancel_reason"] == ("agent_requested" if agent_requested else "unknown")
 
 
 def test_bearer_uses_internal_token_when_action_token_is_unset(monkeypatch) -> None:
@@ -1267,17 +1347,23 @@ def test_upstream_errors_are_failed_dependencies_without_success(monkeypatch):
         async def send(self, value):
             if isinstance(value, str) and json.loads(value)["type"] == "request.commit":
                 await self.events.put(json.dumps({"type": "error", "code": failure_code,
-                    "detail": "controlled rejection"}))
+                    "detail": "controlled rejection", "upstream_logged_failure": reported}))
                 return
             await super().send(value)
-    for failure_code, expected_status in (("invalid_request", 422), ("overloaded", 429), ("timeout", 504)):
+    for stage, failure_code, reported, expected_status, level in (
+        ("brain", "invalid_request", False, 422, logging.ERROR),
+        ("brain", "overloaded", False, 429, logging.ERROR),
+        ("brain", "timeout", False, 504, logging.ERROR),
+        ("brain", "invalid_request", True, 422, logging.ERROR),
+        ("reply", "invalid_request", True, 500, logging.WARNING),
+    ):
         emitted = []
         monkeypatch.setattr(gateway_module.websockets, "connect", lambda *a, **kw: ErrorUpstream())
         monkeypatch.setattr(gateway_module, "emit_service_event", lambda *a, **kw: emitted.append((a, kw)))
         with TestClient(create_inference_gateway_app(_config())).websocket_connect("/v1/inference-session") as socket:
             socket.send_json({"type": "session.open", "contract_version": 4, "session_id": "error-test"})
             assert socket.receive_json()["type"] == "session.ready"
-            socket.send_json({"type": "stage.request", "request_id": "rejected", "stage": "brain",
+            socket.send_json({"type": "stage.request", "request_id": "rejected", "stage": stage,
                 "payload": {}, "media_refs": [], "log_context": {"request_id": "trace-error"}})
             assert socket.receive_json()["type"] == "stage.accepted"
             terminal = socket.receive_json()
@@ -1287,7 +1373,8 @@ def test_upstream_errors_are_failed_dependencies_without_success(monkeypatch):
         calls = [kw for args, kw in emitted if len(args) > 1 and args[1] == "dependency.call"]
         assert len(calls) == 1
         assert calls[0]["status"] == expected_status
-        assert calls[0]["peer"] == "omni_task_brain"
+        assert calls[0]["level"] == level
+        assert calls[0]["peer"] == ("omni_task_brain" if stage == "brain" else "omni_reply_worker")
 
 
 def test_invalid_stage_log_context_has_terminal_and_leaves_media_evictable():

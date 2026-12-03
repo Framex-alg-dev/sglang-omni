@@ -12,6 +12,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from enum import Enum
+from threading import Lock
 from typing import Any, Protocol
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
@@ -55,6 +56,10 @@ _STARTUP_WARMUP_PROMPT = (
     "This is an internal startup warmup request. Return one legal code from "
     "the supplied catalog. The result is discarded and is not an Agent decision."
 )
+_BINDING_WARNING_INTERVAL_SECONDS = 60.0
+_BINDING_WARNING_MAX_KEYS = 128
+_binding_warnings: OrderedDict[tuple[str, ...], tuple[float, int]] = OrderedDict()
+_binding_warnings_lock = Lock()
 
 
 class CompletionClient(Protocol):
@@ -1250,6 +1255,23 @@ def _emit_prompt_binding_drift(
         and snapshot.binding.model_version == config.model_version
     ):
         return
+    key = (
+        snapshot.release_id,
+        snapshot.bundle_sha256,
+        snapshot.binding.model_id,
+        snapshot.binding.model_version,
+        config.model_id,
+        config.model_version,
+    )
+    with _binding_warnings_lock:
+        now = time.monotonic()
+        last_report, suppressed = _binding_warnings.pop(key, (float("-inf"), 0))
+        if now - last_report < _BINDING_WARNING_INTERVAL_SECONDS:
+            _binding_warnings[key] = (last_report, suppressed + 1)
+            return
+        _binding_warnings[key] = (now, 0)
+        if len(_binding_warnings) > _BINDING_WARNING_MAX_KEYS:
+            _binding_warnings.popitem(last=False)
     emit_service_event(
         "omni-action-worker",
         "prompt.binding.drift",
@@ -1264,6 +1286,7 @@ def _emit_prompt_binding_drift(
         bound_model_version=snapshot.binding.model_version,
         serving_model_id=config.model_id,
         serving_model_version=config.model_version,
+        suppressed_since_last_report=suppressed,
         **_action_trace_fields(request),
     )
 

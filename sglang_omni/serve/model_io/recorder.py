@@ -27,12 +27,13 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from sglang_omni.utils.framex_service_logs import emit_service_event
+from sglang_omni.utils.framex_service_logs import emit_service_event, valid_correlation_id
 
 logger = logging.getLogger(__name__)
 
 _DATA_URI = re.compile(r"^data:([^;,]+)?(?:;[^,]*)?;base64,(.*)$", re.DOTALL)
 _SAFE_COMPONENT = re.compile(r"[^A-Za-z0-9_.:-]+")
+_DROP_REPORT_INTERVAL_SECONDS = 60.0
 _SERVICE_BY_STAGE = {
     "event": "omni-event-worker",
     "router": "omni-reply-worker",
@@ -206,6 +207,8 @@ class ModelIORecorder:
         self._state_lock = threading.Lock()
         self._stop_requested = threading.Event()
         self._closed = False
+        self._archive_drops: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+        self._next_drop_report = 0.0
         if root is not None:
             root.mkdir(parents=True, exist_ok=True)
             self._thread = threading.Thread(
@@ -250,7 +253,7 @@ class ModelIORecorder:
                 self._queue.put_nowait(item)
                 return True
             except queue.Full:
-                self._emit(item, "artifact.archive.dropped", reason="queue_full")
+                self._count_archive_drop(item, "queue_full")
                 return False
             except Exception:
                 logger.exception("model I/O enqueue failed")
@@ -282,22 +285,76 @@ class ModelIORecorder:
                 item = self._queue.get(timeout=0.05)
             except queue.Empty:
                 if self._stop_requested.is_set():
+                    self._report_archive_drops(force=True)
                     return
+                self._report_archive_drops()
                 continue
             try:
                 self._write(item)
             except Exception as exc:
-                self._emit(
-                    item, "artifact.archive.failed", reason=type(exc).__name__
+                self._emit_archive_event(
+                    item.stage,
+                    item.context,
+                    "artifact.archive.failed",
+                    reason=type(exc).__name__,
                 )
                 logger.exception("model I/O local archive failed")
             finally:
                 self._queue.task_done()
+            self._report_archive_drops()
+
+    def _count_archive_drop(self, item: _Record, reason: str) -> None:
+        """Count a drop under the caller's state lock."""
+        key = (item.stage, reason)
+        previous = self._archive_drops.get(key)
+        if previous is None:
+            sample = {
+                field: item.context.get(field)
+                for field in (
+                    "request_id",
+                    "root_session_id",
+                    "session_id",
+                    "agent_session_id",
+                    "turn_id",
+                    "action_batch_id",
+                    "channel",
+                )
+            }
+            for field in (
+                "request_id", "root_session_id", "session_id", "agent_session_id", "turn_id"
+            ):
+                if not valid_correlation_id(sample[field]):
+                    sample[field] = None
+            self._archive_drops[key] = (1, sample)
+            return
+        count, sample = previous
+        self._archive_drops[key] = (count + 1, sample)
+
+    def _report_archive_drops(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now < self._next_drop_report:
+            return
+        with self._state_lock:
+            drops = self._archive_drops
+            if not drops:
+                return
+            self._archive_drops = {}
+        self._next_drop_report = now + _DROP_REPORT_INTERVAL_SECONDS
+        for (stage, reason), (count, sample) in drops.items():
+            self._emit_archive_event(
+                stage,
+                sample,
+                "artifact.archive.dropped",
+                level=logging.WARNING,
+                reason=reason,
+                dropped_count=count,
+            )
 
     def _write(self, item: _Record) -> None:
         assert self.root is not None
         if self.max_bytes > 0 and _tree_bytes(self.root) >= self.max_bytes:
-            self._emit(item, "artifact.archive.dropped", reason="local_byte_cap")
+            with self._state_lock:
+                self._count_archive_drop(item, "local_byte_cap")
             return
         context = item.context
         root_session_id = _component(
@@ -391,8 +448,9 @@ class ModelIORecorder:
                 "total_bytes": total_bytes,
             },
         )
-        self._emit(
-            item,
+        self._emit_archive_event(
+            item.stage,
+            item.context,
             "artifact.archive.persisted",
             artifact_id=item.invocation_id,
             manifest_sha256=manifest_sha,
@@ -400,21 +458,22 @@ class ModelIORecorder:
             total_bytes=total_bytes,
         )
 
-    def _emit(self, item: _Record, event: str, **fields: Any) -> None:
-        service = _SERVICE_BY_STAGE.get(item.stage, "omni-reply-worker")
+    def _emit_archive_event(
+        self, stage: str, context: dict[str, Any], event: str, **fields: Any
+    ) -> None:
+        service = _SERVICE_BY_STAGE.get(stage, "omni-reply-worker")
         try:
             emit_service_event(
                 service,
                 event,
                 logger_name=__name__,
-                request_id=item.context.get("request_id"),
-                root_session_id=item.context.get("root_session_id")
-                or item.context.get("session_id"),
-                agent_session_id=item.context.get("agent_session_id"),
-                turn_id=item.context.get("turn_id"),
-                stage=item.stage,
-                action_batch_id=item.context.get("action_batch_id"),
-                channel=item.context.get("channel") if item.context.get("action_batch_id") else None,
+                request_id=context.get("request_id"),
+                root_session_id=context.get("root_session_id") or context.get("session_id"),
+                agent_session_id=context.get("agent_session_id"),
+                turn_id=context.get("turn_id"),
+                stage=stage,
+                action_batch_id=context.get("action_batch_id"),
+                channel=context.get("channel") if context.get("action_batch_id") else None,
                 **fields,
             )
         except Exception:

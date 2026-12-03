@@ -16,8 +16,12 @@ from typing import Any
 import websockets
 from fastapi import FastAPI, WebSocket
 from starlette.websockets import WebSocketDisconnect
+from websockets.exceptions import ConnectionClosed
 
-from sglang_omni.serve.streaming_request import ACTION_RECALL_DECISION_MODE
+from sglang_omni.serve.streaming_request import (
+    ACTION_RECALL_DECISION_MODE,
+    REPLY_FAILURE_LOGGED_CLOSE_REASON,
+)
 from sglang_omni.serve.inference_gateway.speech_synthesis import (
     GatewaySpeechConfig,
     GatewaySpeechError,
@@ -42,15 +46,22 @@ from sglang_omni.utils.framex_service_logs import (
 logger = logging.getLogger(__name__)
 _STAGES = frozenset({"classifier", "brain", "reply", "body", "expression"})
 _EVIDENCE_ROLES = frozenset({"user_audio", "user_camera", "avatar_state"})
+_EXPECTED_CANCEL_REASONS = frozenset(
+    {"agent_requested", "session_closed", "peer_disconnected"}
+)
 
 
 class UpstreamStageError(RuntimeError):
     """An upstream protocol error is a failed operation, not a completed socket."""
-    def __init__(self, code: str, detail: str):
+    def __init__(self, code: str, detail: str, *, upstream_logged_failure: bool = False):
         super().__init__(detail)
         self.code = code
         self.retryable = code in {"overloaded", "timeout"}
-        self.status = {"invalid_request": 422, "overloaded": 429, "timeout": 504}.get(code, 502)
+        self.status = (
+            500 if upstream_logged_failure
+            else {"invalid_request": 422, "overloaded": 429, "timeout": 504}.get(code, 502)
+        )
+        self.upstream_logged_failure = upstream_logged_failure
 
 
 @dataclass(frozen=True)
@@ -253,13 +264,13 @@ class _Session:
             else:
                 raise ValueError(f"unsupported gateway message: {message_type!r}")
 
-    async def close(self) -> None:
+    async def close(self, *, cancel_reason: str | None = None) -> None:
         if self.closed:
             return
         self.closed = True
         tasks = tuple(self.tasks.values())
         for task in tasks:
-            task.cancel()
+            task.cancel(cancel_reason)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self.tasks.clear()
@@ -607,7 +618,10 @@ class _Session:
                 root_session_id=self.root_session_id or None,
                 agent_session_id=self.agent_session_id or None,
                 peer="tts_worker",
+                component="inference_gateway",
+                stage="speech",
                 operation="speech_synthesis",
+                operation_id=correlation_id_or_digest(request_id, prefix="legacy_operation"),
                 status=503,
                 duration_ms=0.0,
                 error_type="TTSUnavailable",
@@ -640,6 +654,7 @@ class _Session:
         assert self.reply_speech is not None
         started = time.perf_counter()
         trace_request_id = adopt_request_id(request_id)[0]
+        logged_operation_id = correlation_id_or_digest(request_id, prefix="legacy_operation")
         next_seq = 0
         sent_bytes = 0
 
@@ -695,25 +710,33 @@ class _Session:
                 root_session_id=self.root_session_id or None,
                 agent_session_id=self.agent_session_id or None,
                 peer="tts_worker",
+                component="inference_gateway",
+                stage="speech",
                 operation="speech_synthesis",
+                operation_id=logged_operation_id,
                 status=200,
                 duration_ms=round((time.perf_counter() - started) * 1000, 3),
                 provider_request_id=result.provider_response_id,
             )
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
+            level, cancel_reason = _dependency_cancellation(exc)
             emit_service_event(
                 "omni-reply-worker",
                 "dependency.call",
-                level=logging.WARNING,
+                level=level,
                 logger_name=__name__,
                 request_id=trace_request_id,
                 root_session_id=self.root_session_id or None,
                 agent_session_id=self.agent_session_id or None,
                 peer="tts_worker",
+                component="inference_gateway",
+                stage="speech",
                 operation="speech_synthesis",
+                operation_id=logged_operation_id,
                 status=499,
                 duration_ms=round((time.perf_counter() - started) * 1000, 3),
                 error_type="CancelledError",
+                cancel_reason=cancel_reason,
             )
             await self.send({"type": "speech.cancelled", "request_id": request_id})
             raise
@@ -727,7 +750,10 @@ class _Session:
                 root_session_id=self.root_session_id or None,
                 agent_session_id=self.agent_session_id or None,
                 peer="tts_worker",
+                component="inference_gateway",
+                stage="speech",
                 operation="speech_synthesis",
+                operation_id=logged_operation_id,
                 status=504 if exc.phase == "timeout" else 502,
                 duration_ms=round((time.perf_counter() - started) * 1000, 3),
                 error_type=type(exc).__name__,
@@ -754,7 +780,10 @@ class _Session:
                 root_session_id=self.root_session_id or None,
                 agent_session_id=self.agent_session_id or None,
                 peer="tts_worker",
+                component="inference_gateway",
+                stage="speech",
                 operation="speech_synthesis",
+                operation_id=logged_operation_id,
                 status=502,
                 duration_ms=round((time.perf_counter() - started) * 1000, 3),
                 error_type="ProviderCallbackError",
@@ -1298,7 +1327,7 @@ class _Session:
             self.reserved_request_ids.discard(request_id)
             await self.send({"type": "request.cancelled", "request_id": request_id})
             return
-        task.cancel()
+        task.cancel("agent_requested")
 
     async def _run_stage(
         self,
@@ -1358,23 +1387,29 @@ class _Session:
                 "dependency.call",
                 logger_name=__name__,
                 peer=_stage_peer(stage),
+                component="inference_gateway",
+                stage=stage,
                 operation=stage,
                 status=200,
                 duration_ms=round((time.perf_counter() - started) * 1000, 3),
                 operation_id=logged_operation_id,
             )
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
+            level, cancel_reason = _dependency_cancellation(exc)
             emit_service_event(
                 "omni-reply-worker",
                 "dependency.call",
-                level=logging.WARNING,
+                level=level,
                 logger_name=__name__,
                 peer=_stage_peer(stage),
+                component="inference_gateway",
+                stage=stage,
                 operation=stage,
                 status=499,
                 duration_ms=round((time.perf_counter() - started) * 1000, 3),
                 operation_id=logged_operation_id,
                 error_type="CancelledError",
+                cancel_reason=cancel_reason,
             )
             await self.send({"type": "stage.cancelled", "request_id": request_id})
             raise
@@ -1385,6 +1420,8 @@ class _Session:
                 level=logging.ERROR,
                 logger_name=__name__,
                 peer=_stage_peer(stage),
+                component="inference_gateway",
+                stage=stage,
                 operation=stage,
                 status=504,
                 duration_ms=round((time.perf_counter() - started) * 1000, 3),
@@ -1402,21 +1439,32 @@ class _Session:
                 }
             )
         except Exception as exc:
-            logger.exception("inference gateway stage failed", extra={"stage": stage})
+            upstream_logged_failure = (
+                isinstance(exc, UpstreamStageError) and exc.upstream_logged_failure
+            ) or (
+                stage == "reply" and isinstance(exc, ConnectionClosed)
+                and exc.rcvd is not None and exc.rcvd.code == 1011
+                and exc.rcvd.reason == REPLY_FAILURE_LOGGED_CLOSE_REASON
+            )
+            if not upstream_logged_failure:
+                logger.exception("inference gateway stage failed", extra={"stage": stage})
             code, retryable = _classify_stage_failure(exc)
             if code == "provider_unavailable":
                 await self._set_stage_availability(stage, False, type(exc).__name__)
             emit_service_event(
                 "omni-reply-worker",
                 "dependency.call",
-                level=logging.ERROR,
+                level=logging.WARNING if upstream_logged_failure else logging.ERROR,
                 logger_name=__name__,
                 peer=_stage_peer(stage),
+                component="inference_gateway",
+                stage=stage,
                 operation=stage,
                 status=exc.status if isinstance(exc, UpstreamStageError) else 502,
                 duration_ms=round((time.perf_counter() - started) * 1000, 3),
                 operation_id=logged_operation_id,
                 error_type=type(exc).__name__,
+                upstream_logged_failure=upstream_logged_failure,
             )
             await self.send(
                 {
@@ -1782,7 +1830,11 @@ class _Session:
                 if event_type == "error":
                     raise UpstreamStageError(
                         event.get("code", "upstream_error"),
-                        event.get("detail", "model stage failed"))
+                        event.get("detail", "model stage failed"),
+                        upstream_logged_failure=(
+                            stage == "reply" and event.get("upstream_logged_failure") is True
+                        ),
+                    )
                 raise RuntimeError("model stage returned an unsupported event")
 
 
@@ -1814,10 +1866,13 @@ def create_inference_gateway_app(config: InferenceGatewayConfig) -> FastAPI:
     @app.websocket("/v1/inference-session")
     async def inference_session(websocket: WebSocket) -> None:
         session = _Session(websocket, config)
+        cancel_reason = None
         try:
             await session.run()
-        except WebSocketDisconnect:
-            pass
+            cancel_reason = "session_closed"
+        except WebSocketDisconnect as exc:
+            if exc.code in {1000, 1001}:
+                cancel_reason = "peer_disconnected"
         except asyncio.TimeoutError:
             await _close_with_error(websocket, "idle_timeout", "gateway receive timeout", 4408)
         except ValueError as exc:
@@ -1829,9 +1884,16 @@ def create_inference_gateway_app(config: InferenceGatewayConfig) -> FastAPI:
             except RuntimeError:
                 pass
         finally:
-            await session.close()
+            await session.close(cancel_reason=cancel_reason)
 
     return app
+
+
+def _dependency_cancellation(exc: asyncio.CancelledError) -> tuple[int, str]:
+    reason = exc.args[0] if exc.args else None
+    if isinstance(reason, str) and reason in _EXPECTED_CANCEL_REASONS:
+        return logging.INFO, reason
+    return logging.WARNING, "unknown"
 
 
 def _classify_stage_failure(exc: Exception) -> tuple[str, bool]:
