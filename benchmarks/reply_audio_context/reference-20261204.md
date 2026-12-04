@@ -12,4 +12,4 @@
 
 配对测试使用相同的对话内容和本轮音频，两种历史各预热 1 次。缓存测试使用同一套原音用例，命中数来自 Worker 的 prefill 日志。
 
-[配对测试逐次结果](reference-genesis-history-modality-20261204.json)
+[配对测试逐次结果](reference-genesis-history-modality-20261204.json) · [缓存测试逐次结果](reference-cache-modality-20261204.json) · [公开压测包](reply-omni-fp8-public-benchmark-20261204.zip)

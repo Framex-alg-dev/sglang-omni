@@ -11,21 +11,23 @@ import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, replace
+from enum import Enum
 from typing import Any, Protocol
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import JSONResponse
-from starlette.websockets import WebSocketDisconnect
 
 from sglang_omni.client.types import GenerateRequest, Message, SamplingParams
 from sglang_omni.serve.http_request_logs import install_framex_http_logging
 from sglang_omni.serve.model_io import get_model_io_recorder
 from sglang_omni.serve.streaming_request import (
+    ACTION_RECALL_DECISION_MODE,
+    CONFIRMED_STREAM_CANCEL,
     StreamedMedia,
     StreamedRequest,
+    StreamedRequestAlreadyCancelled,
+    StreamedRequestCancelFailed,
     media_data_uri,
-    receive_streamed_request,
-    run_until_websocket_disconnect,
     serve_streamed_requests,
 )
 from sglang_omni.utils.structured_logs import emit_structured_log
@@ -35,7 +37,6 @@ from sglang_omni.utils.framex_service_logs import (
     bind_service_log_context,
     correlation_id_or_digest,
     emit_service_event,
-    new_request_id,
     valid_correlation_id,
 )
 
@@ -66,6 +67,8 @@ class CompletionClient(Protocol):
     ) -> Any: ...
 
     async def abort(self, request_id: str) -> Any: ...
+
+    async def abort_and_wait(self, request_id: str) -> None: ...
 
 
 def _action_agent_request(request: ActionDecisionRequest) -> dict[str, Any]:
@@ -266,6 +269,18 @@ class ActionDecisionConfig:
             raise ValueError("action-decision limits must be positive")
 
 
+class _CancellationOutcome(Enum):
+    CONFIRMED = "confirmed"
+    UNCONFIRMED = "unconfirmed"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class _RequestCancellation:
+    confirm_cleanup: bool
+    task: asyncio.Task
+
+
 class ActionDecisionEngine:
     def __init__(
         self,
@@ -289,7 +304,8 @@ class ActionDecisionEngine:
         self._lock = asyncio.Lock()
         self._completed: OrderedDict[str, tuple[str, ActionDecision]] = OrderedDict()
         self._inflight: dict[str, tuple[str, asyncio.Task[ActionDecision]]] = {}
-        self._cancelled: OrderedDict[str, None] = OrderedDict()
+        self._cancelling: dict[str, _RequestCancellation] = {}
+        self._cancelled: OrderedDict[str, _CancellationOutcome] = OrderedDict()
 
     async def warmup(self, *, timeout_s: float = 30.0) -> dict[str, Any]:
         """Compile the exact Action decision path before accepting traffic."""
@@ -367,42 +383,43 @@ class ActionDecisionEngine:
             raise ValueError("action decision requires Agent prompt_snapshot")
         digest = _request_digest(request)
         async with self._lock:
-            if request.request_id in self._cancelled:
-                raise asyncio.CancelledError("logical_body_request_cancelled")
-            completed = self._completed.get(request.request_id)
-            if completed is not None:
-                if completed[0] != digest:
-                    raise ValueError("request_id was reused with different input")
-                self._completed.move_to_end(request.request_id)
-                emit_structured_log(
-                    "action",
-                    "action_decision_idempotent_replay",
-                    component="action_decision",
-                    request_id=request.request_id,
-                    session_id=request.session_id,
-                    turn_id=request.trace_turn_id or request.turn_id,
-                    decision_point_id=request.decision_point_id,
-                    channel=request.channel.value,
-                )
-                return completed[1]
-            inflight = self._inflight.get(request.request_id)
-            if inflight is not None:
-                if inflight[0] != digest:
-                    raise ValueError("request_id was reused with different input")
-                task = inflight[1]
-            else:
-                task = asyncio.create_task(
-                    self._decide_once(request),
-                    name=f"action-decision:{request.channel.value}:{request.request_id}",
-                )
-                self._inflight[request.request_id] = (digest, task)
-                task.add_done_callback(
-                    lambda finished, current=request, current_digest=digest: (
-                        asyncio.create_task(
-                            self._settle(current, current_digest, finished)
+            cancellation = self._cancellation_state(request.request_id)
+            if cancellation is None:
+                completed = self._completed.get(request.request_id)
+                if completed is not None:
+                    if completed[0] != digest:
+                        raise ValueError("request_id was reused with different input")
+                    self._completed.move_to_end(request.request_id)
+                    emit_structured_log(
+                        "action",
+                        "action_decision_idempotent_replay",
+                        component="action_decision",
+                        request_id=request.request_id,
+                        session_id=request.session_id,
+                        turn_id=request.trace_turn_id or request.turn_id,
+                        decision_point_id=request.decision_point_id,
+                        channel=request.channel.value,
+                    )
+                    return completed[1]
+                inflight = self._inflight.get(request.request_id)
+                if inflight is not None:
+                    if inflight[0] != digest:
+                        raise ValueError("request_id was reused with different input")
+                    task = inflight[1]
+                else:
+                    task = asyncio.create_task(
+                        self._decide_once(request),
+                        name=f"action-decision:{request.channel.value}:{request.request_id}",
+                    )
+                    self._inflight[request.request_id] = (digest, task)
+                    task.add_done_callback(
+                        lambda finished, current=request, current_digest=digest: (
+                            asyncio.create_task(
+                                self._settle(current, current_digest, finished)
+                            )
                         )
                     )
-                )
+        await self._raise_cancellation(cancellation)
         try:
             decision = await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -416,8 +433,11 @@ class ActionDecisionEngine:
                 decision_point_id=request.decision_point_id,
                 channel=request.channel.value,
             )
+            if not asyncio.current_task().cancelling():
+                await self._raise_cancellation(self._cancellation_state(request.request_id))
             raise
         except Exception as exc:
+            await self._raise_cancellation(self._cancellation_state(request.request_id))
             emit_structured_log(
                 "error",
                 "action_decision_failed",
@@ -432,27 +452,79 @@ class ActionDecisionEngine:
             )
             raise
         await self._settle(request, digest, task)
+        await self._raise_cancellation(self._cancellation_state(request.request_id))
         return decision
 
-    async def cancel(self, request_id: str) -> None:
-        """Remove API waiters as well as requests already in model scheduling."""
-        async with self._lock:
-            self._cancelled[request_id] = None
-            self._cancelled.move_to_end(request_id)
-            while len(self._cancelled) > self.config.idempotency_cache_size:
-                self._cancelled.popitem(last=False)
-            entry = self._inflight.get(request_id)
-            task = entry[1] if entry is not None else None
-            if task is not None:
-                task.cancel("logical_body_request_cancelled")
+    def _cancellation_state(self, request_id: str) -> _RequestCancellation | _CancellationOutcome | None:
+        return self._cancelling.get(request_id) or self._cancelled.get(request_id)
+
+    @staticmethod
+    async def _raise_cancellation(state: _RequestCancellation | _CancellationOutcome | None) -> None:
+        if state is None:
+            return
+        if isinstance(state, _RequestCancellation):
+            try:
+                await asyncio.shield(state.task)
+            except Exception as exc:
+                raise StreamedRequestCancelFailed("recall cleanup failed") from exc
+            state = _CancellationOutcome.CONFIRMED if state.confirm_cleanup else _CancellationOutcome.UNCONFIRMED
+        if state is _CancellationOutcome.CONFIRMED:
+            raise StreamedRequestAlreadyCancelled("recall request was cancelled")
+        if state is _CancellationOutcome.FAILED:
+            raise StreamedRequestCancelFailed("recall cleanup failed")
+        raise asyncio.CancelledError("logical_body_request_cancelled")
+
+    async def cancel(self, request_id: str, *, confirm_cleanup: bool = False) -> None:
+        """All waiters on this logical request share one cleanup operation."""
+        while True:
+            async with self._lock:
+                if self._cancelled.get(request_id) is _CancellationOutcome.CONFIRMED:
+                    return
+                pending = self._cancelling.get(request_id)
+                if pending is None:
+                    self._completed.pop(request_id, None)
+                    inflight = self._inflight.get(request_id)
+                    model_task = inflight[1] if inflight is not None else None
+                    task = asyncio.create_task(self._cancel_request(request_id, model_task, confirm_cleanup))
+                    task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+                    pending = _RequestCancellation(confirm_cleanup, task)
+                    self._cancelling[request_id] = pending
+            if not confirm_cleanup or pending.confirm_cleanup:
+                await asyncio.shield(pending.task)
+                return
+            # A transport disconnect can start best-effort cleanup first. An
+            # explicit cancellation must still collect physical confirmations.
+            await asyncio.gather(asyncio.shield(pending.task), return_exceptions=True)
+
+    async def _cancel_request(
+        self, request_id: str, model_task: asyncio.Task | None, confirm_cleanup: bool,
+    ) -> None:
+        outcome = _CancellationOutcome.FAILED
+        if not confirm_cleanup and model_task is not None:
+            model_task.cancel("logical_body_request_cancelled")
         try:
-            await self._client.abort(request_id)
+            try:
+                if confirm_cleanup:
+                    await self._client.abort_and_wait(request_id)
+                else:
+                    await self._client.abort(request_id)
+            finally:
+                if model_task is not None:
+                    if not model_task.done():
+                        model_task.cancel("logical_body_request_cancelled")
+                    await asyncio.gather(model_task, return_exceptions=True)
+            outcome = _CancellationOutcome.CONFIRMED if confirm_cleanup else _CancellationOutcome.UNCONFIRMED
         finally:
-            if task is not None:
-                await asyncio.gather(task, return_exceptions=True)
+            async with self._lock:
+                self._cancelled[request_id] = outcome
+                self._cancelled.move_to_end(request_id)
+                while len(self._cancelled) > self.config.idempotency_cache_size:
+                    self._cancelled.popitem(last=False)
+                self._cancelling.pop(request_id)
         emit_structured_log("action", "action_decision_cancel_terminal",
                             component="action_decision", request_id=request_id,
-                            api_waiter_removed=True, model_abort_requested=True)
+                            api_waiter_removed=True, model_abort_requested=True,
+                            model_cleanup_confirmed=confirm_cleanup)
 
     async def _settle(
         self,
@@ -464,7 +536,8 @@ class ActionDecisionEngine:
             current = self._inflight.get(request.request_id)
             if current is not None and current[1] is task:
                 self._inflight.pop(request.request_id, None)
-            if task.cancelled() or task.exception() is not None:
+            if (task.cancelled() or task.exception() is not None
+                    or self._cancellation_state(request.request_id) is not None):
                 return
             self._completed[request.request_id] = (digest, task.result())
             self._completed.move_to_end(request.request_id)
@@ -924,7 +997,6 @@ def create_action_decision_app(
     client: CompletionClient,
     *,
     config: ActionDecisionConfig,
-    performance_token: str | None = None,
 ) -> FastAPI:
     engine = ActionDecisionEngine(client, config=config)
     app = FastAPI(title="sglang-omni-action-decision", version="1")
@@ -977,182 +1049,6 @@ def create_action_decision_app(
             },
             status_code=200 if ready else 503,
         )
-
-    @app.post("/v1/action-decision")
-    async def decide(request: Request) -> JSONResponse:
-        request_started = time.perf_counter()
-        authenticate(request)
-        body = await request.body()
-        if len(body) > config.max_body_bytes:
-            raise HTTPException(status_code=413, detail="request body too large")
-        try:
-            raw = json.loads(body)
-            if isinstance(raw, dict):
-                _adopt_stream_log_request_id(
-                    raw,
-                    request.state.framex_request_id,
-                    root_session_id=request.state.framex_root_session_id,
-                )
-            decision_request = _parse_request(raw, media=(), config=config)
-            _emit_action_agent_request(
-                decision_request, operation="action_decision", transport="http"
-            )
-            decision = await _decide_with_service_log(
-                engine, decision_request, operation="action_decision"
-            )
-        except (json.JSONDecodeError, TypeError, ValueError) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        response = _with_prompt_receipt(decision.to_dict(), decision_request)
-        _emit_action_agent_response(
-            decision_request,
-            response,
-            operation="action_decision",
-            transport="http",
-            total_ms=(time.perf_counter() - request_started) * 1000.0,
-        )
-        return JSONResponse(response)
-
-    @app.websocket("/v1/action-decision/realtime")
-    async def decide_realtime(websocket: WebSocket) -> None:
-        request_started = time.perf_counter()
-        request_id = new_request_id()
-        trace_request_id = request_id
-        root_session_id: str | None = None
-        turn_id: str | None = None
-        operation_id: str | None = None
-        connected = False
-        close_reason = "completed"
-        try:
-            streamed = await receive_streamed_request(
-                websocket,
-                expected_authorization=f"Bearer {config.token}",
-                max_total_bytes=config.max_body_bytes,
-                allowed_audio_roles=ACTION_AUDIO_ROLES | {"assistant_spoken"},
-            )
-            if streamed is None:
-                return
-            request_id = streamed.request_id
-            payload = dict(streamed.payload)
-            # The outer ID is the end-to-end log correlation ID. The payload
-            # ID remains the inference/idempotency key and may differ.
-            payload.setdefault("request_id", request_id)
-            _adopt_stream_log_request_id(payload, request_id, preserve_trace_id=True)
-            decision_request = _parse_request(payload, media=streamed.media, config=config)
-            _emit_action_agent_request(
-                decision_request,
-                operation="action_decision",
-                transport="websocket",
-            )
-            trace_request_id = decision_request.trace_request_id or request_id
-            root_session_id = decision_request.root_session_id or correlation_id_or_digest(
-                decision_request.session_id, prefix="legacy_root"
-            )
-            turn_id = correlation_id_or_digest(
-                decision_request.turn_id, prefix="legacy_turn"
-            )
-            operation_id = correlation_id_or_digest(
-                decision_request.request_id, prefix="legacy_operation"
-            )
-            emit_service_event(
-                "omni-action-worker",
-                "ws.connected",
-                logger_name=__name__,
-                request_id=trace_request_id,
-                root_session_id=root_session_id,
-                turn_id=turn_id,
-                connection_type="action_decision_realtime",
-                operation_id=operation_id,
-                agent_session_id=decision_request.agent_session_id,
-            )
-            connected = True
-            decision = await run_until_websocket_disconnect(
-                websocket,
-                _decide_with_service_log(
-                    engine, decision_request, operation="action_decision"
-                ),
-                abort=lambda: engine.cancel(decision_request.request_id),
-            )
-            response = _with_prompt_receipt(decision.to_dict(), decision_request)
-            await websocket.send_json(
-                {
-                    "type": "response.completed",
-                    "request_id": request_id,
-                    "response": response,
-                }
-            )
-            _emit_action_agent_response(
-                decision_request,
-                response,
-                operation="action_decision",
-                transport="websocket",
-                total_ms=(time.perf_counter() - request_started) * 1000.0,
-            )
-        except WebSocketDisconnect:
-            close_reason = "peer_disconnected"
-            return
-        except (TypeError, ValueError) as exc:
-            close_reason = "invalid_request"
-            emit_service_event(
-                "omni-action-worker",
-                "ws.request.failed",
-                level=logging.WARNING,
-                logger_name=__name__,
-                request_id=request_id,
-                operation="action_decision",
-                status=400,
-                error_type=type(exc).__name__,
-            )
-            await websocket.send_json(
-                {
-                    "type": "error",
-                    "request_id": request_id,
-                    "code": "invalid_request",
-                    "detail": str(exc),
-                }
-            )
-            await websocket.close(code=4400)
-        except Exception as exc:
-            close_reason = "internal_error"
-            emit_service_event(
-                "omni-action-worker",
-                "ws.request.failed",
-                level=logging.ERROR,
-                logger_name=__name__,
-                request_id=request_id,
-                operation="action_decision",
-                status=500,
-                error_type=type(exc).__name__,
-            )
-            emit_structured_log(
-                "error",
-                "action_decision_failed",
-                component="action_decision",
-                request_id=request_id,
-                error_type=type(exc).__name__,
-                detail=str(exc),
-            )
-            await websocket.send_json(
-                {
-                    "type": "error",
-                    "request_id": request_id,
-                    "code": "model_error",
-                    "detail": str(exc),
-                }
-            )
-            await websocket.close(code=1011)
-        finally:
-            if connected:
-                emit_service_event(
-                    "omni-action-worker",
-                    "ws.closed",
-                    logger_name=__name__,
-                    request_id=trace_request_id,
-                    root_session_id=root_session_id,
-                    turn_id=turn_id,
-                    connection_type="action_decision_realtime",
-                    operation_id=operation_id,
-                    reason=close_reason,
-                )
 
     @app.post("/v1/action-recall")
     async def recall_audio(request: Request) -> JSONResponse:
@@ -1211,10 +1107,8 @@ def create_action_decision_app(
             payload, default_session_id=decision_request.session_id
         )
         if not valid_correlation_id(action_batch_id):
-            action_batch_id = payload.get("log_context", {}).get("action_batch_id")
-        # Malformed optional telemetry must never reject an inference request.
-        if not valid_correlation_id(action_batch_id):
-            action_batch_id = None
+            # Malformed optional telemetry must never reject an inference request.
+            action_batch_id = _action_batch_from_context(payload)
         decision_request = replace(
             decision_request,
             trace_request_id=trace_request_id,
@@ -1257,19 +1151,32 @@ def create_action_decision_app(
             payload = dict(streamed.payload)
             payload.setdefault("request_id", streamed.request_id)
             _adopt_stream_log_request_id(payload, streamed.request_id, preserve_trace_id=True)
-            decision_request, public_id = parse_recall(
-                payload, streamed.media, transport="websocket"
-            )
+            native = payload.get("mode") == ACTION_RECALL_DECISION_MODE
+            if native:
+                decision_request = _parse_request(payload, media=streamed.media, config=config)
+                public_id = decision_request.request_id
+                _emit_action_agent_request(
+                    decision_request, operation="action_recall", transport="websocket"
+                )
+            else:
+                decision_request, public_id = parse_recall(
+                    payload, streamed.media, transport="websocket"
+                )
             try:
                 decision = await _decide_with_service_log(
                     engine, decision_request, operation="action_recall"
                 )
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as exc:
                 if asyncio.current_task().cancelling():
-                    await engine.cancel(decision_request.request_id)
+                    await engine.cancel(
+                        decision_request.request_id,
+                        confirm_cleanup=exc.args == (CONFIRMED_STREAM_CANCEL,),
+                    )
                     raise
                 raise ValueError("recall request was cancelled") from None
             sent_requests[streamed.request_id] = decision_request
+            if native:
+                return _with_prompt_receipt(decision.to_dict(), decision_request)
             return _recall_response(public_id, decision, decision_request)
 
         def response_sent(
@@ -1287,26 +1194,18 @@ def create_action_decision_app(
                 total_ms=total_ms,
             )
 
+        def cancel_settled(request_id: str) -> None:
+            sent_requests.pop(request_id, None)
+
         await serve_streamed_requests(
             websocket, recall, expected_authorization=f"Bearer {config.token}",
             max_requests=4, max_media_items=3, max_item_bytes=MAX_RECALL_AUDIO_BYTES,
-            max_total_bytes=config.max_body_bytes, allowed_audio_roles=ACTION_AUDIO_ROLES,
+            max_total_bytes=config.max_body_bytes,
+            allowed_audio_roles=ACTION_AUDIO_ROLES | {"assistant_spoken"},
+            media_limits=lambda payload: (64, 32 * 1024 * 1024)
+            if payload.get("mode") == ACTION_RECALL_DECISION_MODE else (3, MAX_RECALL_AUDIO_BYTES),
             on_response_sent=response_sent,
-        )
-
-    if performance_token is not None:
-        normalized_performance_token = performance_token.strip()
-        if not normalized_performance_token:
-            raise ValueError("performance control token must not be empty")
-        from sglang_omni.serve.performance_control.service import (
-            register_performance_control,
-        )
-
-        app.state.client = client
-        register_performance_control(
-            app,
-            token=normalized_performance_token,
-            service="omni-action-worker",
+            on_cancel_settled=cancel_settled,
         )
 
     return app
@@ -1430,9 +1329,15 @@ def _parse_request(
         root_session_id=root_session_id,
         agent_session_id=agent_session_id,
         trace_turn_id=trace_turn_id,
+        trace_action_batch_id=_action_batch_from_context(raw),
     )
     _emit_prompt_binding_drift(request, config)
     return request
+
+
+def _action_batch_from_context(raw: dict[str, Any]) -> str | None:
+    value = raw.get("log_context", {}).get("action_batch_id")
+    return value if valid_correlation_id(value) else None
 
 
 def _parse_log_context(

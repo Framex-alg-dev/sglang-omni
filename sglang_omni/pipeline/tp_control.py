@@ -38,6 +38,12 @@ class TPWorkMessage:
     data: Any
 
 
+@dataclass
+class _PendingAdminResults:
+    future: asyncio.Future[list[AdminResultMessage]]
+    results: dict[int, AdminResultMessage]
+
+
 class TPLeaderFanout:
     """Broadcast leader-owned stage events to TP followers."""
 
@@ -53,6 +59,8 @@ class TPLeaderFanout:
         self._follower_work_queues = list(follower_work_queues)
         self._follower_abort_queues = list(follower_abort_queues)
         self._follower_admin_result_queues = list(follower_admin_result_queues or [])
+        self._pending_admin: dict[str, _PendingAdminResults] = {}
+        self._admin_readers: dict[int, asyncio.Task] = {}
 
     async def fanout_control(
         self,
@@ -60,8 +68,22 @@ class TPLeaderFanout:
             ShutdownMessage | ProfilerStartMessage | ProfilerStopMessage | AdminMessage
         ),
     ) -> None:
-        for q in self._follower_work_queues:
-            q.put_nowait(msg)
+        if isinstance(msg, AdminMessage) and self._follower_admin_result_queues:
+            future = asyncio.get_running_loop().create_future()
+            future.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            self._pending_admin[msg.operation.op_id] = _PendingAdminResults(future, {})
+            for rank, q in enumerate(self._follower_admin_result_queues):
+                if rank not in self._admin_readers or self._admin_readers[rank].done():
+                    self._admin_readers[rank] = asyncio.create_task(self._read_admin_results(rank, q))
+        try:
+            for q in self._follower_work_queues:
+                q.put_nowait(msg)
+        except Exception:
+            if isinstance(msg, AdminMessage):
+                pending = self._pending_admin.pop(msg.operation.op_id, None)
+                if pending is not None:
+                    pending.future.cancel()
+            raise
 
     def fanout_work(self, payload: Any) -> None:
         msg = TPWorkMessage(request_id=getattr(payload, "request_id", ""), data=payload)
@@ -82,30 +104,41 @@ class TPLeaderFanout:
         if not self._follower_admin_result_queues:
             return []
 
-        loop = asyncio.get_running_loop()
-        tasks = [
-            loop.run_in_executor(
-                None,
-                lambda q=q: q.get(timeout=timeout_s),
-            )
-            for q in self._follower_admin_result_queues
-        ]
-        raw_results = await asyncio.gather(*tasks)
-        results: list[AdminResultMessage] = []
-        for msg in raw_results:
+        pending = self._pending_admin[op_id]
+        try:
+            return await asyncio.wait_for(pending.future, timeout=timeout_s)
+        finally:
+            self._pending_admin.pop(op_id, None)
+
+    async def _read_admin_results(self, rank: int, q: Any) -> None:
+        # Exactly one consumer per follower queue. Results can arrive out of order.
+        while self._pending_admin:
+            try:
+                msg = await asyncio.to_thread(q.get, timeout=_WORK_POLL_SECONDS)
+            except queue_mod.Empty:
+                continue
+            except (EOFError, OSError) as exc:
+                for pending in self._pending_admin.values():
+                    if not pending.future.done():
+                        pending.future.set_exception(exc)
+                return
             if not isinstance(msg, AdminResultMessage):
-                raise ValueError(
-                    f"Unexpected TP follower admin result: {type(msg).__name__}"
-                )
-            if msg.result.op_id != op_id:
-                raise ValueError(
-                    "Unexpected TP follower admin op id: "
-                    f"{msg.result.op_id} != {op_id}"
-                )
-            results.append(msg)
-        return results
+                logger.warning("Unexpected TP follower admin result: %s", type(msg).__name__)
+                continue
+            pending = self._pending_admin.get(msg.result.op_id)
+            if pending is None or pending.future.done():
+                continue
+            pending.results[rank] = msg
+            if len(pending.results) == len(self._follower_admin_result_queues):
+                pending.future.set_result([pending.results[i] for i in sorted(pending.results)])
 
     def close(self) -> None:
+        for task in self._admin_readers.values():
+            task.cancel()
+        for pending in self._pending_admin.values():
+            pending.future.cancel()
+        self._admin_readers.clear()
+        self._pending_admin.clear()
         self._follower_work_queues.clear()
         self._follower_abort_queues.clear()
         self._follower_admin_result_queues.clear()

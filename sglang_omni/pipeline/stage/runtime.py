@@ -34,6 +34,7 @@ from sglang_omni.profiler.decision_timing import (
     request_metadata as decision_request_metadata,
 )
 from sglang_omni.profiler.torch_profiler import TorchProfiler
+from sglang_omni.proto.admin import ACTION_ABORT_SETTLEMENT
 from sglang_omni.proto import (
     AdminMessage,
     AdminResult,
@@ -144,6 +145,7 @@ class Stage:
         self._running = False
         self._aborted: set[str] = set()
         self._active_requests: set[str] = set()
+        self._abort_admin_tasks: set[asyncio.Task] = set()
         self._stream_queue: StreamQueue | None = None
         self._stream_chunk_counters: dict[tuple[str, str], int] = {}
         self._first_stream_chunk_seen: set[str] = set()
@@ -309,6 +311,9 @@ class Stage:
             if self._scheduler_crash_error is None:
                 raise
         finally:
+            for task in self._abort_admin_tasks:
+                task.cancel()
+            await asyncio.gather(*self._abort_admin_tasks, return_exceptions=True)
             await self.stop()
             abort_task.cancel()
             outbox_task.cancel()
@@ -335,7 +340,15 @@ class Stage:
         elif isinstance(msg, ProfilerStopMessage):
             self._on_profiler_stop(msg)
         elif isinstance(msg, AdminMessage):
-            await self._on_admin(msg)
+            if msg.operation.action == ACTION_ABORT_SETTLEMENT:
+                task = asyncio.create_task(self._on_admin(msg))
+                self._abort_admin_tasks.add(task)
+                task.add_done_callback(self._abort_admin_tasks.discard)
+                task.add_done_callback(
+                    lambda done: self._on_background_task_done(done, "Action abort settlement")
+                )
+            else:
+                await self._on_admin(msg)
 
     def _schedule_receive_task(
         self,
@@ -905,6 +918,16 @@ class Stage:
 
     async def _run_admin_operation(self, operation: Any) -> AdminResult:
         try:
+            if operation.action == ACTION_ABORT_SETTLEMENT:
+                request_id = operation.payload["request_id"]
+                self._record_aborted_request_id(request_id)
+                self._comm.cleanup(request_id)
+                self._clear_request_state(request_id)
+                future = self.scheduler.abort_and_wait(request_id)
+                await asyncio.wait_for(asyncio.wrap_future(future), timeout=operation.timeout_s)
+                return self._admin_result(
+                    operation, success=True, data={"request_cleanup_confirmed": True}
+                )
             handler = getattr(self.scheduler, "admin", None)
             if handler is None:
                 return self._admin_result(

@@ -73,8 +73,8 @@ async def receive(ws, timeout):
     return frame
 
 
-async def probe(endpoint, timeout, payload, duration, workload, turns):
-    request_id = "audio-context-" + uuid.uuid4().hex
+async def probe(endpoint, timeout, payload, duration, workload, turns, request_id=None):
+    request_id = request_id or "audio-context-" + uuid.uuid4().hex
     start = json.dumps({
         "type": "request.start",
         "contract_version": 2,
@@ -114,6 +114,7 @@ async def probe(endpoint, timeout, payload, duration, workload, turns):
         raise RuntimeError("Request completed without a text delta")
     result = {
         "workload": workload,
+        "request_id": request_id,
         "historical_turns": turns,
         "clips": len(payload["audios"]),
         "input_audio_s": round(duration, 3),

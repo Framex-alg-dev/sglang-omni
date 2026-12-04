@@ -130,7 +130,7 @@ def build_user_prompt(request: ActionDecisionRequest, catalog: ResolvedCatalog) 
         catalog = "ACTION_CATALOG" if request.channel is DecisionChannel.BODY else "EXPRESSION_CATALOG"
         prompt = (requested_action_user_section(request.requested_action) +
                   "\n[CONVERSATION_BACKGROUND]\n" + background +
-                  "\n[FINAL_TASK]\n按 USER_REQUESTED_ACTION 的名称和定义匹配下一刻明确目标。" +
+                  "\n[FINAL_TASK]\n根据 USER_REQUESTED_ACTION 的原文匹配下一刻明确目标。" +
                   f"从 {catalog} 中选择能真正完成该目标的一项；没有匹配项选择000。只输出所选项的 code。")
     return prompt
 

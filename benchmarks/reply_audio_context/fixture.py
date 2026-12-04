@@ -115,6 +115,7 @@ def generate(root, engine):
             "images": [],
         },
         "history_audio": clips[:-1],
+        "history_text": [{"role": role, "content": line} for _, role, line, _ in items[:-1]],
         "current_audio": clips[-1],
         "last_user_control": {"type": "text", "text": "听完本轮音频后，接着之前的故事回答。"},
         "system_message": {"role": "system", "content": "请用中文延续对话和原来的故事。"},

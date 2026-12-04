@@ -6,6 +6,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+ACTION_ABORT_SETTLEMENT = "action_abort_settlement"
+
 ADMIN_MODEL_INFO = "model_info"
 ADMIN_PAUSE_GENERATION = "pause_generation"
 ADMIN_CONTINUE_GENERATION = "continue_generation"

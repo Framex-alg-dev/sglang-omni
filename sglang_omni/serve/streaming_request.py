@@ -19,6 +19,20 @@ from starlette.websockets import WebSocketDisconnect
 T = TypeVar("T")
 
 
+ACTION_RECALL_DECISION_MODE = "decision"
+
+
+CONFIRMED_STREAM_CANCEL = "confirmed_stream_cancel"
+
+
+class StreamedRequestAlreadyCancelled(ValueError):
+    """The logical request was cancelled and its cleanup was confirmed."""
+
+
+class StreamedRequestCancelFailed(ValueError):
+    """The logical request did not receive a cleanup confirmation."""
+
+
 @dataclass(frozen=True)
 class StreamedMedia:
     media_id: str
@@ -229,6 +243,8 @@ async def serve_streamed_requests(
     max_item_bytes: int,
     max_total_bytes: int,
     allowed_audio_roles: frozenset[str],
+    media_limits: Callable[[dict[str, Any]], tuple[int, int]] | None = None,
+    on_cancel_settled: Callable[[str], None] | None = None,
     on_response_sent: Callable[
         [StreamedRequest, dict[str, Any], float], None
     ] | None = None,
@@ -238,6 +254,7 @@ async def serve_streamed_requests(
         return
     uploads: dict[str, _StreamUpload] = {}
     running: dict[str, asyncio.Task[None]] = {}
+    cancelling: dict[str, asyncio.Task[None]] = {}
     send_lock = asyncio.Lock()
 
     async def send(event: dict[str, Any]) -> None:
@@ -251,10 +268,19 @@ async def serve_streamed_requests(
             try:
                 response = await handle(request)
                 event = {"type": "response.completed", "response": response}
-            except (TypeError, ValueError) as exc:
-                event = {"type": "error", "code": "invalid_request", "detail": str(exc)}
-            except Exception:
-                event = {"type": "error", "code": "model_error", "detail": "recall failed"}
+            except Exception as exc:
+                if request_id in cancelling:
+                    raise
+                if isinstance(exc, StreamedRequestAlreadyCancelled):
+                    event = {"type": "error", "code": "request_already_cancelled"}
+                elif isinstance(exc, StreamedRequestCancelFailed):
+                    event = {"type": "error", "code": "cancel_failed"}
+                elif isinstance(exc, (TypeError, ValueError)):
+                    event = {"type": "error", "code": "invalid_request", "detail": str(exc)}
+                else:
+                    event = {"type": "error", "code": "model_error", "detail": "recall failed"}
+            if request_id in cancelling:
+                return
             wire_event = {**event, "request_id": request_id}
             await send(wire_event)
             if on_response_sent is not None:
@@ -266,7 +292,24 @@ async def serve_streamed_requests(
         except WebSocketDisconnect:
             pass
         finally:
-            running.pop(request_id, None)
+            if request_id not in cancelling:
+                running.pop(request_id, None)
+
+    async def finish_cancel(request_id: str, task: asyncio.Task[None]) -> None:
+        result, = await asyncio.gather(task, return_exceptions=True)
+        running.pop(request_id, None)
+        if on_cancel_settled is not None:
+            on_cancel_settled(request_id)
+        if isinstance(result, Exception):
+            event = {"type": "error", "code": "cancel_failed", "request_id": request_id}
+        else:
+            event = {"type": "request.cancelled", "request_id": request_id}
+        try:
+            await send(event)
+        except (WebSocketDisconnect, RuntimeError):
+            pass  # the peer disconnected after requesting cancellation
+        finally:
+            cancelling.pop(request_id, None)
 
     try:
         while True:
@@ -284,21 +327,36 @@ async def serve_streamed_requests(
                 request_id = _string(message, "request_id")
                 if kind == "request.start":
                     _, payload = _parse_stream_start(message)
-                    if request_id in uploads or request_id in running:
+                    if request_id in uploads or request_id in running or request_id in cancelling:
                         raise ValueError("request_id is already active on this connection")
                     if len(uploads) + len(running) >= max_requests:
                         raise ValueError("too many active requests on this connection")
                     uploads[request_id] = _StreamUpload(payload)
                     await send({"type": "request.ready", "request_id": request_id, "contract_version": 2})
                     continue
+                if kind == "request.cancel" and on_cancel_settled is not None:
+                    if request_id in cancelling:
+                        continue
+                    uploads.pop(request_id, None)
+                    task = running.get(request_id)
+                    if task is None:
+                        await send({"type": "request.cancelled", "request_id": request_id})
+                    else:
+                        task.cancel(CONFIRMED_STREAM_CANCEL)
+                        cancelling[request_id] = asyncio.create_task(finish_cancel(request_id, task))
+                    continue
                 upload = uploads.get(request_id)
                 if upload is None:
                     raise ValueError("request_id has no pending request.start")
                 if kind == "input.media":
                     assert raw is not None
+                    item_limit, byte_limit = (
+                        media_limits(upload.payload) if media_limits is not None
+                        else (max_media_items, max_item_bytes)
+                    )
                     size = _check_media_size(
                         message, len(upload.media), upload.total_bytes,
-                        max_media_items, max_item_bytes, max_total_bytes,
+                        item_limit, byte_limit, max_total_bytes,
                     )
                     item = _parse_stream_media(message, raw, size, allowed_audio_roles)
                     if item.media_id in upload.media:
@@ -322,10 +380,10 @@ async def serve_streamed_requests(
     except WebSocketDisconnect:
         pass
     finally:
-        tasks = tuple(running.values())
+        tasks = tuple(task for rid, task in running.items() if rid not in cancelling)
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, *cancelling.values(), return_exceptions=True)
 
 
 def inject_openai_media(

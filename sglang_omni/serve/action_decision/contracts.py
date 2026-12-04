@@ -41,7 +41,7 @@ class ActionDecisionRequest:
     avatar_current_text: str | None = None
     avatar_history_text: str | None = None
     # Explicit next-action request, never an extra catalog definition.
-    requested_action: dict[str, str] | None = None
+    requested_action: str | None = None
     # Agent-owned immutable rules. The service only renders request/catalog data.
     prompt_snapshot: ActionPromptSnapshot | None = None
     # The existing request_id remains the inference operation/cancellation key.

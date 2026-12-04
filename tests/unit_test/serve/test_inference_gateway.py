@@ -5,6 +5,8 @@ import hashlib
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from fastapi.testclient import TestClient
 from sglang_omni.utils.framex_service_logs import current_service_log_context
 
@@ -119,7 +121,7 @@ class _Upstream:
 def _config(**kwargs) -> InferenceGatewayConfig:
     return InferenceGatewayConfig(
         stages={stage: UpstreamStage(f"ws://{stage}") for stage in (
-            "classifier", "brain", "reply", "body", "expression", "performance"
+            "classifier", "brain", "reply", "body", "expression"
         )},
         **kwargs,
     )
@@ -140,34 +142,103 @@ def test_stage_failures_are_classified_by_recovery_semantics() -> None:
     )
 
 
-def test_bearer_uses_first_configured_fallback(monkeypatch) -> None:
-    monkeypatch.delenv("SGLANG_OMNI_PERFORMANCE_CONTROL_TOKEN", raising=False)
-    monkeypatch.setenv("SGLANG_OMNI_ACTION_DECISION_TOKEN", "action-token")
+def test_bearer_uses_internal_token_when_action_token_is_unset(monkeypatch) -> None:
+    monkeypatch.delenv("SGLANG_OMNI_ACTION_DECISION_TOKEN", raising=False)
     monkeypatch.setenv("SGLANG_OMNI_INTERNAL_MODEL_TOKEN", "internal-token")
 
     assert gateway_main._bearer(
-        "SGLANG_OMNI_PERFORMANCE_CONTROL_TOKEN",
-        fallback=(
-            "SGLANG_OMNI_ACTION_DECISION_TOKEN",
-            "SGLANG_OMNI_INTERNAL_MODEL_TOKEN",
-        ),
-    ) == "Bearer action-token"
+        "SGLANG_OMNI_ACTION_DECISION_TOKEN",
+        fallback="SGLANG_OMNI_INTERNAL_MODEL_TOKEN",
+    ) == "Bearer internal-token"
 
 
-def test_gateway_main_preserves_framex_logging_handlers(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        (None, "127.0.0.1"),
+        ("localhost", "127.0.0.1"),
+        ("10.199.0.15", "10.199.0.15"),
+        ("fd12::1", "fd12::1"),
+    ],
+)
+def test_gateway_main_preserves_logging_and_ignores_old_performance_env(
+    monkeypatch, host, expected,
+) -> None:
+    if host is None:
+        monkeypatch.delenv("SGLANG_OMNI_GATEWAY_HOST", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_OMNI_GATEWAY_HOST", host)
     observed = {}
+    performance_url = "ws://legacy/v1/performance-control/realtime"
+    monkeypatch.setenv("SGLANG_OMNI_GATEWAY_PERFORMANCE_URL", performance_url)
+    monkeypatch.setenv("SGLANG_OMNI_ACTION_DECISION_TOKEN", "action-token")
+    monkeypatch.setenv("SGLANG_OMNI_PERFORMANCE_CONTROL_TOKEN", "legacy-token")
     monkeypatch.setattr(gateway_main, "configure_service_logging", lambda *_args: None)
     monkeypatch.setattr(gateway_main, "emit_service_event", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(gateway_main, "create_inference_gateway_app", lambda _config: object())
     monkeypatch.setattr(
         gateway_main.uvicorn,
         "run",
-        lambda _app, **kwargs: observed.update(kwargs),
+        lambda app, **kwargs: observed.update(app=app, **kwargs),
     )
 
     gateway_main.main()
 
     assert observed["log_config"] is None
+    assert observed["host"] == expected
+    with TestClient(observed["app"]) as client:
+        stages = client.get("/ready").json()["stages"]
+        assert stages == dict.fromkeys(_config().stages, True)
+
+
+@pytest.mark.parametrize("host", ["", "0.0.0.0", "::", "8.8.8.8", "example.invalid"])
+def test_gateway_rejects_bind_outside_private_networks(monkeypatch, host) -> None:
+    monkeypatch.setenv("SGLANG_OMNI_GATEWAY_HOST", host)
+    with pytest.raises(ValueError, match="must be a private or loopback IP address"):
+        gateway_main.main()
+
+
+def test_gateway_rejects_disabled_performance_without_interrupting_reply(monkeypatch) -> None:
+    def connect(url, **_kwargs):
+        assert url == "ws://reply"
+        return _Upstream()
+
+    monkeypatch.setattr(gateway_module.websockets, "connect", connect)
+    config = _config()
+    stages = config.stages
+    client = TestClient(create_inference_gateway_app(config))
+    assert client.get("/ready").json()["stages"] == dict.fromkeys(stages, True)
+
+    with client.websocket_connect("/v1/inference-session") as socket:
+        socket.send_json(
+            {"type": "session.open", "contract_version": 4, "session_id": "s1"}
+        )
+        assert socket.receive_json()["stages"] == dict.fromkeys(stages, True)
+        socket.send_json(
+            {
+                "type": "stage.request",
+                "request_id": "legacy-1",
+                "stage": "performance",
+                "payload": {},
+            }
+        )
+        rejected = socket.receive_json()
+        assert rejected["type"] == "stage.error"
+        assert rejected["request_id"] == "legacy-1"
+        assert rejected["code"] == "provider_unavailable"
+        assert rejected["retryable"] is False
+
+        socket.send_json(
+            {
+                "type": "stage.request",
+                "request_id": "reply-1",
+                "stage": "reply",
+                "payload": {"messages": [{"role": "user", "content": "hello"}]},
+            }
+        )
+        assert socket.receive_json()["type"] == "stage.accepted"
+        completed = socket.receive_json()
+        assert completed["type"] == "stage.completed"
+        assert completed["request_id"] == "reply-1"
 
 
 def test_reply_speech_envelope_accepts_marker_without_newline() -> None:
@@ -402,16 +473,21 @@ def test_session_registers_media_once_and_routes_multiple_stages(monkeypatch) ->
         assert media_header["evidence_role"] == "user_camera"
 
 
-def test_action_stage_injects_its_channel(monkeypatch) -> None:
+@pytest.mark.parametrize("channel", ["body", "expression"])
+def test_action_stage_injects_its_channel_and_decision_mode(monkeypatch, channel) -> None:
     upstreams = []
+    route = f"ws://{channel}/v1/action-recall"
 
-    def connect(*_args, **_kwargs):
+    def connect(url, **_kwargs):
+        assert url == route
         upstream = _Upstream()
         upstreams.append(upstream)
         return upstream
 
     monkeypatch.setattr(gateway_module.websockets, "connect", connect)
-    client = TestClient(create_inference_gateway_app(_config()))
+    config = _config()
+    config.stages[channel] = UpstreamStage(route)
+    client = TestClient(create_inference_gateway_app(config))
     with client.websocket_connect("/v1/inference-session") as socket:
         socket.send_json(
             {"type": "session.open", "contract_version": 4, "session_id": "s1"}
@@ -420,9 +496,9 @@ def test_action_stage_injects_its_channel(monkeypatch) -> None:
         socket.send_json(
             {
                 "type": "stage.request",
-                "request_id": "body-1",
-                "stage": "body",
-                "payload": {"turn_id": "t1", "log_context": {"request_id": "trace-body-1"}},
+                "request_id": "action-1",
+                "stage": channel,
+                "payload": {"turn_id": "t1", "log_context": {"request_id": "trace-action-1"}},
                 "media_refs": [],
             }
         )
@@ -433,9 +509,10 @@ def test_action_stage_injects_its_channel(monkeypatch) -> None:
 
     request_start = json.loads(upstreams[0].sent[0])
     payload = request_start["payload"]
-    assert payload["channel"] == "body"
+    assert payload["channel"] == channel
+    assert payload["mode"] == "decision"
     _adopt_stream_log_request_id(payload, request_start["request_id"], preserve_trace_id=True)
-    assert payload["log_context"]["request_id"] == upstreams[0].trace_context.request_id == "trace-body-1"
+    assert payload["log_context"]["request_id"] == upstreams[0].trace_context.request_id == "trace-action-1"
 
 
 def test_reply_stage_overwrites_cache_owner_with_gateway_session(monkeypatch) -> None:
@@ -687,7 +764,6 @@ def test_speech_request_uses_one_whole_text_synthesis(monkeypatch) -> None:
                 "brain",
                 "classifier",
                 "expression",
-                "performance",
                 "reply",
             )
         }
@@ -697,7 +773,7 @@ def test_speech_request_uses_one_whole_text_synthesis(monkeypatch) -> None:
                 "request_id": "speech-1",
                 "text": "连续说完这句话。",
                 "voice": "character-voice",
-                "instruction": "自然地说",
+                "instruction": "放慢语速，轻声安抚",
             }
         )
         assert socket.receive_json()["type"] == "speech.accepted"
@@ -713,7 +789,7 @@ def test_speech_request_uses_one_whole_text_synthesis(monkeypatch) -> None:
     assert done["audio_bytes"] == 8
     assert done["chunk_count"] == 2
     assert instances[0].calls == [
-        ("连续说完这句话。", "character-voice", "自然地说")
+        ("连续说完这句话。", "character-voice", "放慢语速，轻声安抚")
     ]
     assert instances[0].closed
 

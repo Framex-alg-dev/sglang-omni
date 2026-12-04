@@ -1,0 +1,290 @@
+{
+  "model": "qwen3-omni-reply-audio-fp8",
+  "historical_turns": 50,
+  "runs_per_mode": 3,
+  "max_output_tokens": 48,
+  "cache": {
+    "runs": {
+      "fresh_50": [
+        {
+          "workload": "fresh_50_1",
+          "request_id": "omni-infra-fresh_50_1-4ccd6f755e81",
+          "historical_turns": 50,
+          "clips": 101,
+          "input_audio_s": 299.235,
+          "full_upload_and_ready_ms": 34.9,
+          "first_text_packet_after_commit_ms": 1021.8,
+          "done_after_commit_ms": 1268.9,
+          "prompt_tokens": 7530,
+          "completion_tokens": 35,
+          "finish_reason": "stop",
+          "new_prefill_tokens": 7530,
+          "cached_prompt_tokens": 0
+        },
+        {
+          "workload": "fresh_50_2",
+          "request_id": "omni-infra-fresh_50_2-60ae352195a0",
+          "historical_turns": 50,
+          "clips": 101,
+          "input_audio_s": 299.235,
+          "full_upload_and_ready_ms": 32.1,
+          "first_text_packet_after_commit_ms": 1023.3,
+          "done_after_commit_ms": 1118.6,
+          "prompt_tokens": 7530,
+          "completion_tokens": 14,
+          "finish_reason": "stop",
+          "new_prefill_tokens": 7530,
+          "cached_prompt_tokens": 0
+        },
+        {
+          "workload": "fresh_50_3",
+          "request_id": "omni-infra-fresh_50_3-178feed6fa5f",
+          "historical_turns": 50,
+          "clips": 101,
+          "input_audio_s": 299.235,
+          "full_upload_and_ready_ms": 37.7,
+          "first_text_packet_after_commit_ms": 1019.5,
+          "done_after_commit_ms": 1214.9,
+          "prompt_tokens": 7530,
+          "completion_tokens": 28,
+          "finish_reason": "stop",
+          "new_prefill_tokens": 7530,
+          "cached_prompt_tokens": 0
+        }
+      ],
+      "seed_49": [
+        {
+          "workload": "seed_49_1",
+          "request_id": "omni-infra-seed_49_1-3b691b2252c1",
+          "historical_turns": 49,
+          "clips": 99,
+          "input_audio_s": 292.765,
+          "full_upload_and_ready_ms": 30.9,
+          "first_text_packet_after_commit_ms": 972.2,
+          "done_after_commit_ms": 994.8,
+          "prompt_tokens": 7432,
+          "completion_tokens": 4,
+          "finish_reason": "stop",
+          "new_prefill_tokens": 7432,
+          "cached_prompt_tokens": 0
+        },
+        {
+          "workload": "seed_49_2",
+          "request_id": "omni-infra-seed_49_2-2bfc1e0ec5a1",
+          "historical_turns": 49,
+          "clips": 99,
+          "input_audio_s": 292.765,
+          "full_upload_and_ready_ms": 27.7,
+          "first_text_packet_after_commit_ms": 989.8,
+          "done_after_commit_ms": 1012.4,
+          "prompt_tokens": 7432,
+          "completion_tokens": 4,
+          "finish_reason": "stop",
+          "new_prefill_tokens": 7432,
+          "cached_prompt_tokens": 0
+        },
+        {
+          "workload": "seed_49_3",
+          "request_id": "omni-infra-seed_49_3-51f2b0be465e",
+          "historical_turns": 49,
+          "clips": 99,
+          "input_audio_s": 292.765,
+          "full_upload_and_ready_ms": 34.4,
+          "first_text_packet_after_commit_ms": 989.7,
+          "done_after_commit_ms": 1178.1,
+          "prompt_tokens": 7432,
+          "completion_tokens": 27,
+          "finish_reason": "stop",
+          "new_prefill_tokens": 7432,
+          "cached_prompt_tokens": 0
+        }
+      ],
+      "continuation_50": [
+        {
+          "workload": "continuation_50_1",
+          "request_id": "omni-infra-continuation_50_1-0997a307d99b",
+          "historical_turns": 50,
+          "clips": 101,
+          "input_audio_s": 299.235,
+          "full_upload_and_ready_ms": 28.6,
+          "first_text_packet_after_commit_ms": 921.6,
+          "done_after_commit_ms": 1066.6,
+          "prompt_tokens": 7530,
+          "completion_tokens": 21,
+          "finish_reason": "stop",
+          "new_prefill_tokens": 4758,
+          "cached_prompt_tokens": 2772
+        },
+        {
+          "workload": "continuation_50_2",
+          "request_id": "omni-infra-continuation_50_2-df62defe165f",
+          "historical_turns": 50,
+          "clips": 101,
+          "input_audio_s": 299.235,
+          "full_upload_and_ready_ms": 31.4,
+          "first_text_packet_after_commit_ms": 918.3,
+          "done_after_commit_ms": 1127.7,
+          "prompt_tokens": 7530,
+          "completion_tokens": 30,
+          "finish_reason": "stop",
+          "new_prefill_tokens": 4758,
+          "cached_prompt_tokens": 2772
+        },
+        {
+          "workload": "continuation_50_3",
+          "request_id": "omni-infra-continuation_50_3-d406441c5409",
+          "historical_turns": 50,
+          "clips": 101,
+          "input_audio_s": 299.235,
+          "full_upload_and_ready_ms": 31.6,
+          "first_text_packet_after_commit_ms": 916.2,
+          "done_after_commit_ms": 981.5,
+          "prompt_tokens": 7530,
+          "completion_tokens": 10,
+          "finish_reason": "stop",
+          "new_prefill_tokens": 4758,
+          "cached_prompt_tokens": 2772
+        }
+      ],
+      "repeat_50": [
+        {
+          "workload": "repeat_50_1",
+          "request_id": "omni-infra-repeat_50_1-13bbdeb414d5",
+          "historical_turns": 50,
+          "clips": 101,
+          "input_audio_s": 299.235,
+          "full_upload_and_ready_ms": 32.4,
+          "first_text_packet_after_commit_ms": 647.4,
+          "done_after_commit_ms": 829.2,
+          "prompt_tokens": 7530,
+          "completion_tokens": 26,
+          "finish_reason": "stop",
+          "new_prefill_tokens": 1,
+          "cached_prompt_tokens": 7529
+        },
+        {
+          "workload": "repeat_50_2",
+          "request_id": "omni-infra-repeat_50_2-a5723484e314",
+          "historical_turns": 50,
+          "clips": 101,
+          "input_audio_s": 299.235,
+          "full_upload_and_ready_ms": 28.8,
+          "first_text_packet_after_commit_ms": 640.3,
+          "done_after_commit_ms": 770.7,
+          "prompt_tokens": 7530,
+          "completion_tokens": 19,
+          "finish_reason": "stop",
+          "new_prefill_tokens": 1,
+          "cached_prompt_tokens": 7529
+        },
+        {
+          "workload": "repeat_50_3",
+          "request_id": "omni-infra-repeat_50_3-cc2d9f54d54e",
+          "historical_turns": 50,
+          "clips": 101,
+          "input_audio_s": 299.235,
+          "full_upload_and_ready_ms": 29.8,
+          "first_text_packet_after_commit_ms": 640.8,
+          "done_after_commit_ms": 670.0,
+          "prompt_tokens": 7530,
+          "completion_tokens": 5,
+          "finish_reason": "stop",
+          "new_prefill_tokens": 1,
+          "cached_prompt_tokens": 7529
+        }
+      ]
+    },
+    "summary": {
+      "fresh_50": {
+        "first_text_packet_after_commit_ms": {
+          "min": 1019.5,
+          "median": 1021.8,
+          "max": 1023.3
+        },
+        "done_after_commit_ms": {
+          "min": 1118.6,
+          "median": 1214.9,
+          "max": 1268.9
+        },
+        "prompt_tokens": {
+          "min": 7530,
+          "median": 7530,
+          "max": 7530
+        },
+        "cached_prompt_tokens": {
+          "min": 0,
+          "median": 0,
+          "max": 0
+        }
+      },
+      "seed_49": {
+        "first_text_packet_after_commit_ms": {
+          "min": 972.2,
+          "median": 989.7,
+          "max": 989.8
+        },
+        "done_after_commit_ms": {
+          "min": 994.8,
+          "median": 1012.4,
+          "max": 1178.1
+        },
+        "prompt_tokens": {
+          "min": 7432,
+          "median": 7432,
+          "max": 7432
+        },
+        "cached_prompt_tokens": {
+          "min": 0,
+          "median": 0,
+          "max": 0
+        }
+      },
+      "continuation_50": {
+        "first_text_packet_after_commit_ms": {
+          "min": 916.2,
+          "median": 918.3,
+          "max": 921.6
+        },
+        "done_after_commit_ms": {
+          "min": 981.5,
+          "median": 1066.6,
+          "max": 1127.7
+        },
+        "prompt_tokens": {
+          "min": 7530,
+          "median": 7530,
+          "max": 7530
+        },
+        "cached_prompt_tokens": {
+          "min": 2772,
+          "median": 2772,
+          "max": 2772
+        }
+      },
+      "repeat_50": {
+        "first_text_packet_after_commit_ms": {
+          "min": 640.3,
+          "median": 640.8,
+          "max": 647.4
+        },
+        "done_after_commit_ms": {
+          "min": 670.0,
+          "median": 770.7,
+          "max": 829.2
+        },
+        "prompt_tokens": {
+          "min": 7530,
+          "median": 7530,
+          "max": 7530
+        },
+        "cached_prompt_tokens": {
+          "min": 7529,
+          "median": 7529,
+          "max": 7529
+        }
+      }
+    },
+    "measurement": "Per-request cache counts from matching isolated Worker's single-request prefill log records."
+  },
+  "worker_revision": "30e8226ff9f69fe7b72ba22214d4cbc6efcff0f1"
+}

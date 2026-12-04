@@ -10,16 +10,24 @@ Omni 权重，但每个决策点发起两次互相独立的请求：
 - `channel=expression`：8 个基础表情 + `IF0`（保持）+ `000`（不支持）。
 
 CPU Gateway 的五个阶段为 `classifier`、`brain`、`reply`、`body`、
-`expression`。`body` 和 `expression` 都转发到
-`/v1/action-decision/realtime`；Gateway 会写入并校验对应的 `channel`。
+`expression`。`body` 和 `expression` 转发到 `/v1/action-recall`。
+Gateway 会写入并校验对应的 `channel`，并写入 `mode=decision`。
+配置了 `SGLANG_OMNI_GATEWAY_BODY_URL` 或 `SGLANG_OMNI_GATEWAY_EXPRESSION_URL`
+的实例需将对应 URL 更新到 `/v1/action-recall`。
 
 ## 请求
 
 WebSocket 使用通用的 `request.start` / `input.media` / `request.commit`
-传输协议。`request.start.payload` 至少包含：
+传输协议。`/v1/action-recall` 的长连接可以同时承载普通召回和带图像的决策，
+并按 `request_id` 返回结果。决策请求的 `request.start.payload` 如下，生产请求还须
+携带 Agent 当前绑定的 `prompt_snapshot`。
+
+显式动作使用 `mode=action_request`，将用户的原始动作描述放在 `user_input.text`。
+服务将整段文本作为本次动作目标。
 
 ```json
 {
+  "mode": "decision",
   "request_id": "action:turn-1:initial:body",
   "session_id": "sess-1",
   "turn_id": "turn-1",
@@ -37,8 +45,9 @@ WebSocket 使用通用的 `request.start` / `input.media` / `request.commit`
 
 ## 输出约束
 
-候选来自版本化产品目录、两-token 映射和受信任 Agent 绑定。服务在启动时验证
-完整映射与模型 tokenizer；推理时同时使用：
+Agent 通过 `allowed_candidate_ids` 传入当前角色、窗口和通道允许的候选。服务根据
+版本化产品目录和两-token 映射校验候选，并在启动时验证完整映射与模型 tokenizer。
+推理时使用以下约束。
 
 - 候选 code 的服务端正则约束；
 - `min_new_tokens=2`、`max_new_tokens=2`；

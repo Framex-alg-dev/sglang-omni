@@ -19,6 +19,9 @@ from sglang_omni.serve.agent_prompt_snapshot import (
     decode_router_prompt_snapshot,
     decode_timeline_prompt_snapshot,
 )
+from sglang_omni.serve.timeline_detection.client_model import (
+    SglangClientTimelineDetectionModel,
+)
 from sglang_omni.serve.timeline_detection.direct_e50 import DirectE50Profile
 from sglang_omni.serve.timeline_detection.event1115 import (
     event1115_names_from_agent_snapshot,
@@ -186,7 +189,8 @@ def test_action_snapshot_preserves_nonblocking_logical_model_binding() -> None:
     assert snapshot.binding.model_version == "knowledge-release"
 
 
-def test_timeline_session_uses_agent_prompt_registry_and_receipt_identity() -> None:
+def test_timeline_session_uses_agent_prompt_registry_and_default_cadence(monkeypatch) -> None:
+    monkeypatch.delenv("SGLANG_OMNI_TIMELINE_MODEL_PROTOCOL", raising=False)
     raw_snapshot = _timeline_snapshot()
     start = _start_from_json(
         {
@@ -206,6 +210,11 @@ def test_timeline_session_uses_agent_prompt_registry_and_receipt_identity() -> N
 
     assert start.prompt_snapshot is not None
     assert start.prompt_snapshot.release_id == "timeline-1115-v1"
+    model = SglangClientTimelineDetectionModel(
+        object(), start, model_version=start.prompt_snapshot.binding.model_version
+    )
+    assert model.prompt_version == start.prompt_snapshot.release_id
+    assert model._inference_interval_ms == 500
     names = event1115_names_from_agent_snapshot(
         start.prompt_snapshot.system_prompt,
         start.prompt_snapshot.event_registry_json,
@@ -247,7 +256,7 @@ def test_timeline_profile_uses_agent_documents_without_local_prompt_files(
     monkeypatch,
 ) -> None:
     snapshot = decode_timeline_prompt_snapshot(_timeline_snapshot())
-    monkeypatch.setenv("SGLANG_OMNI_TIMELINE_MODEL_PROTOCOL", "direct-1115-v1")
+    monkeypatch.delenv("SGLANG_OMNI_TIMELINE_MODEL_PROTOCOL", raising=False)
     monkeypatch.delenv("SGLANG_OMNI_TIMELINE_SYSTEM_PROMPT_PATH", raising=False)
 
     profile = DirectE50Profile.from_environment(
@@ -257,6 +266,7 @@ def test_timeline_profile_uses_agent_documents_without_local_prompt_files(
     )
 
     assert profile is not None
+    assert profile.protocol == "direct-1115-v1"
     assert profile.system_prompt == snapshot.system_prompt
     assert profile.prompt_version == "timeline-1115-v1"
     assert profile.allowed_event_ids == frozenset(f"E{index}" for index in range(96))

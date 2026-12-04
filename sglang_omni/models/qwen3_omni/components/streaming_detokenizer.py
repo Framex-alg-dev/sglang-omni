@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import queue as _queue_mod
 from collections import OrderedDict
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -72,6 +73,7 @@ class StreamingDetokenizeScheduler:
         self._running = False
         self._state: dict[str, _RequestState] = {}
         self._done_seen: OrderedDict[str, None] = OrderedDict()
+        self._settled_aborts: OrderedDict[str, None] = OrderedDict()
 
     def start(self) -> None:
         self._running = True
@@ -79,6 +81,17 @@ class StreamingDetokenizeScheduler:
             try:
                 msg = self.inbox.get(timeout=0.1)
             except _queue_mod.Empty:
+                continue
+
+            if msg.type == "abort_settlement":
+                self.abort(msg.request_id)
+                self._settled_aborts[msg.request_id] = None
+                if len(self._settled_aborts) > _DONE_SEEN_MAX:
+                    self._settled_aborts.popitem(last=False)
+                if msg.data.set_running_or_notify_cancel():
+                    msg.data.set_result(None)
+                continue
+            if msg.request_id in self._settled_aborts:
                 continue
 
             # Per-request failure isolation: a malformed payload, tokenizer
@@ -114,6 +127,11 @@ class StreamingDetokenizeScheduler:
     def abort(self, request_id: str) -> None:
         self._state.pop(request_id, None)
         self._done_seen.pop(request_id, None)
+
+    def abort_and_wait(self, request_id: str) -> Future[None]:
+        receipt: Future[None] = Future()
+        self.inbox.put(IncomingMessage(request_id, "abort_settlement", receipt))
+        return receipt
 
     def _ensure_state(self, request_id: str) -> _RequestState:
         s = self._state.get(request_id)

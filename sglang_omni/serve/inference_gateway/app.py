@@ -17,6 +17,7 @@ import websockets
 from fastapi import FastAPI, WebSocket
 from starlette.websockets import WebSocketDisconnect
 
+from sglang_omni.serve.streaming_request import ACTION_RECALL_DECISION_MODE
 from sglang_omni.serve.inference_gateway.speech_synthesis import (
     GatewaySpeechConfig,
     GatewaySpeechError,
@@ -39,9 +40,7 @@ from sglang_omni.utils.framex_service_logs import (
 
 
 logger = logging.getLogger(__name__)
-_STAGES = frozenset(
-    {"classifier", "brain", "reply", "body", "expression", "performance"}
-)
+_STAGES = frozenset({"classifier", "brain", "reply", "body", "expression"})
 _EVIDENCE_ROLES = frozenset({"user_audio", "user_camera", "avatar_state"})
 
 
@@ -81,8 +80,8 @@ class InferenceGatewayConfig:
     prompt_debug_token: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
-        if set(self.stages) != _STAGES:
-            raise ValueError("gateway requires exactly the six model stages")
+        if self.stages.keys() != _STAGES:
+            raise ValueError("gateway requires classifier, brain, reply, body, and expression")
         if self.request_timeout_seconds <= 0 or self.receive_idle_timeout_seconds <= 0:
             raise ValueError("gateway timeouts must be positive")
         if min(
@@ -185,7 +184,7 @@ class _Session:
         self.reserved_request_ids: set[str] = set()
         self.speculative_buffered_bytes = 0
         self.segment_flush_tasks: dict[str, asyncio.Task[None]] = {}
-        self.stage_available = {stage: True for stage in _STAGES}
+        self.stage_available = dict.fromkeys(config.stages, True)
         self.availability_epoch = 0
         self.availability_probes: dict[str, asyncio.Task[None]] = {}
 
@@ -372,7 +371,18 @@ class _Session:
         request_id = _string(message, "request_id")
         if request_id in self.tasks or request_id in self.reserved_request_ids:
             raise ValueError("gateway request_id is already active")
-        stage = _one_of(message, "stage", _STAGES)
+        stage = _string(message, "stage")
+        if stage not in self.config.stages:
+            await self.send(
+                {
+                    "type": "stage.error",
+                    "request_id": request_id,
+                    "code": "provider_unavailable",
+                    "detail": f"gateway stage {stage} is not configured",
+                    "retryable": False,
+                }
+            )
+            return
         payload = message.get("payload")
         if not isinstance(payload, dict):
             raise ValueError("gateway stage payload must be an object")
@@ -1525,6 +1535,11 @@ class _Session:
             if upstream.authorization
             else None
         )
+        if stage == "brain":
+            # Keep lineage bound in Gateway for the legacy Brain wire protocol.
+            payload = {key: value for key, value in payload.items() if key != "log_context"}
+        elif stage in {"body", "expression"}:
+            payload = {**payload, "mode": ACTION_RECALL_DECISION_MODE}
         async with websockets.connect(
             upstream.url,
             additional_headers=headers,
@@ -1537,11 +1552,7 @@ class _Session:
                         "type": "request.start",
                         "contract_version": 2,
                         "request_id": request_id,
-                        # Temporary legacy Brain compatibility: keep lineage
-                        # bound in Gateway; omit it only from the upstream wire.
-                        "payload": ({key: value for key, value in payload.items()
-                                     if key != "log_context"}
-                                    if stage == "brain" else payload),
+                        "payload": payload,
                     },
                     ensure_ascii=False,
                     separators=(",", ":"),
@@ -1903,7 +1914,7 @@ def _stage_log_context(
 def _stage_peer(stage: str) -> str:
     if stage == "brain":
         return "omni_task_brain"
-    if stage in {"body", "expression", "performance"}:
+    if stage in {"body", "expression"}:
         return "omni_action_worker"
     return "omni_reply_worker"
 
