@@ -190,6 +190,17 @@ def build_thinker_inputs(
         media_cache_keys["audio"] = f"audio:{audio_ck}"
 
     result: dict[str, Any] = {"model_inputs": thinker_model_inputs}
+    audio_item_keys = (encoder_inputs.get("audio_encoder") or {}).get("audio_item_cache_keys")
+    audio_output_lengths = audio_out.get("audio_output_lengths")
+    if (
+        isinstance(audio_item_keys, list)
+        and isinstance(audio_output_lengths, torch.Tensor)
+        and len(audio_item_keys) == int(audio_output_lengths.numel())
+    ):
+        result["audio_cache_segments"] = {
+            "keys": audio_item_keys,
+            "lengths": audio_output_lengths,
+        }
     if media_cache_keys:
         result["media_cache_keys"] = media_cache_keys
     return result

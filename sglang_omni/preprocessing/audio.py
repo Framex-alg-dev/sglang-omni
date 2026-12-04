@@ -276,3 +276,18 @@ def compute_audio_cache_key(audios: Any) -> str | None:
     from .cache_key import compute_media_cache_key
 
     return compute_media_cache_key(audios, prefix="audio")
+
+
+def compute_audio_prefix_cache_keys(audios: Any) -> list[str] | None:
+    """Return cache keys for each growing audio history prefix."""
+    from .cache_key import compute_media_prefix_cache_keys
+
+    return compute_media_prefix_cache_keys(audios, prefix="audio")
+
+
+def compute_audio_prefix_and_item_cache_keys(
+    audios: Any,
+) -> tuple[list[str], list[str]] | None:
+    from .cache_key import compute_media_prefix_and_item_cache_keys
+
+    return compute_media_prefix_and_item_cache_keys(audios, prefix="audio")

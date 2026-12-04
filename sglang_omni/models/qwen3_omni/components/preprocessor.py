@@ -22,6 +22,9 @@ from transformers.models.qwen3_omni_moe.processing_qwen3_omni_moe import (
 )
 
 from sglang_omni.models.qwen3_omni.action_timing import record_action_stage_timing
+from sglang_omni.models.qwen3_omni.components.cached_audio_features import (
+    CachedAudioFeatureExtractor,
+)
 from sglang_omni.models.qwen3_omni.payload_types import Qwen3OmniPipelineState
 from sglang_omni.models.qwen3_omni.request_builders import build_lightweight_mm_inputs
 from sglang_omni.models.weight_loader import resolve_model_path
@@ -30,6 +33,7 @@ from sglang_omni.preprocessing import (
     build_image_mm_inputs,
     build_video_mm_inputs,
     compute_audio_cache_key,
+    compute_audio_prefix_and_item_cache_keys,
     compute_image_cache_key,
     compute_video_cache_key,
     ensure_audio_list_async,
@@ -308,6 +312,13 @@ class Qwen3OmniPreprocessor:
         from .image_preprocess import optimize_image_processor
 
         optimize_image_processor(getattr(self.processor, "image_processor", None))
+        self._cpu_audio_cache_enabled = (
+            os.environ.get("SGLANG_OMNI_CPU_AUDIO_CACHE", "1") != "0"
+        )
+        feature_extractor = getattr(self.processor, "feature_extractor", None)
+        if self._cpu_audio_cache_enabled and feature_extractor is not None:
+            self._cached_audio_features = CachedAudioFeatureExtractor(feature_extractor)
+            self.processor.feature_extractor = self._cached_audio_features
         self.tokenizer = self.processor.tokenizer
         ensure_chat_template(
             self.tokenizer,
@@ -322,11 +333,57 @@ class Qwen3OmniPreprocessor:
         # media/history. Keep only a small, one-shot cache of the prepared
         # media objects so child preprocessing does not decode them again.
         self._action_context_cache = PreparedMediaCache()
+        self._decoded_audio_cache = PreparedMediaCache(
+            max_entries=2048,
+            max_bytes=256 << 20,
+            per_session_bytes=64 << 20,
+            ttl_seconds=900,
+        )
         self._action_token_blueprints: OrderedDict[
             tuple[str, str], tuple[str, torch.Tensor]
         ] = OrderedDict()
         self._action_token_blueprint_limit = 64
         self._action_token_blueprint_invalid_scopes: set[str] = set()
+
+    def release_session(self, owner: str) -> None:
+        self._action_context_cache.release_session(owner)
+        self._decoded_audio_cache.release_session(owner)
+        if hasattr(self, "_cached_audio_features"):
+            self._cached_audio_features.release_session(owner)
+
+    async def _load_audio_list_cached(
+        self,
+        raw_audios: Any,
+        *,
+        target_sr: int,
+        owner: str,
+        item_keys: list[str] | None,
+    ) -> list[Any]:
+        if (
+            not isinstance(raw_audios, list)
+            or item_keys is None
+            or not getattr(self, "_cpu_audio_cache_enabled", True)
+            or not hasattr(self, "_decoded_audio_cache")
+        ):
+            return await ensure_audio_list_async(raw_audios, target_sr=target_sr)
+        keys = [
+            _contextualize_cache_key(key, target_sr=target_sr)
+            for key in item_keys
+        ]
+        cached = [
+            self._decoded_audio_cache.get((owner, key)) if key else None
+            for key in keys
+        ]
+        missing = [idx for idx, value in enumerate(cached) if value is None]
+        if missing:
+            loaded = await ensure_audio_list_async(
+                [raw_audios[idx] for idx in missing], target_sr=target_sr
+            )
+            for idx, value in zip(missing, loaded):
+                cached[idx] = value
+                if keys[idx] and value is not None:
+                    self._decoded_audio_cache.put((owner, keys[idx]), value)
+        return cached
 
     def _action_token_blueprint(
         self,
@@ -740,6 +797,12 @@ class Qwen3OmniPreprocessor:
         for values in encoder_inputs.values():
             if values.get("cache_key"):
                 values["cache_key"] = _contextualize_cache_key(values["cache_key"], owner=media_owner)
+            for field in ("audio_prefix_cache_keys", "audio_item_cache_keys"):
+                if values.get(field):
+                    values[field] = [
+                        _contextualize_cache_key(key, owner=media_owner)
+                        for key in values[field]
+                    ]
         state = Qwen3OmniPipelineState(
             raw_inputs=raw_inputs,
             mm_inputs=build_lightweight_mm_inputs(full_mm_inputs),
@@ -935,7 +998,15 @@ class Qwen3OmniPreprocessor:
 
             # Compute cache keys BEFORE conversion (paths are cheap to hash)
             image_cache_key = compute_image_cache_key(raw_images)
-            raw_audio_cache_key = compute_audio_cache_key(raw_audios)
+            audio_keys = compute_audio_prefix_and_item_cache_keys(raw_audios)
+            raw_audio_prefix_cache_keys, raw_audio_item_cache_keys = (
+                audio_keys if audio_keys is not None else (None, None)
+            )
+            raw_audio_cache_key = (
+                raw_audio_prefix_cache_keys[-1]
+                if raw_audio_prefix_cache_keys
+                else compute_audio_cache_key(raw_audios)
+            )
             video_cache_key = compute_video_cache_key(raw_videos)
             action_context_key = self._action_context_cache_key(payload)
             cached_context = self._get_action_context_cache(
@@ -978,7 +1049,14 @@ class Qwen3OmniPreprocessor:
                         extract_audio=extract_audio_from_video_flag,
                         audio_target_sr=audio_target_sr,
                     ),
-                    ensure_audio_list_async(raw_audios, target_sr=audio_target_sr),
+                    self._load_audio_list_cached(
+                        raw_audios,
+                        target_sr=audio_target_sr,
+                        owner=payload.request.metadata.get("media_cache_owner")
+                        or payload.request.metadata.get("session_instance_id")
+                        or payload.request_id,
+                        item_keys=raw_audio_item_cache_keys,
+                    ),
                 )
                 videos, sampled_video_fps, extracted_audio_from_video = videos_result
 
@@ -1029,6 +1107,8 @@ class Qwen3OmniPreprocessor:
             audios = []
             image_cache_key = None
             raw_audio_cache_key = None
+            raw_audio_prefix_cache_keys = None
+            raw_audio_item_cache_keys = None
             video_cache_key = None
             audio_target_sr = 16000
             video_fps = self.default_video_fps
@@ -1110,15 +1190,48 @@ class Qwen3OmniPreprocessor:
         # boundary. Session prewarm pays that cost; normal turns process only
         # the dynamic state/media/current-input tail.
         use_blueprint = blueprint_ids is not None and blueprint_status == "hit"
-        hf_inputs = self.processor(
-            text=processor_text if use_blueprint else prompt_text,
-            images=images or None,
-            videos=videos or None,
-            audio=audios or None,
-            add_special_tokens=False,
-            return_tensors="pt",
-            **processor_kwargs,
+        # Scope feature reuse to the same private media owner as the GPU cache.
+        # Video audio is interleaved with frames and remains on the official
+        # full-processing path.
+        media_owner = payload.request.metadata.get("media_cache_owner") or (
+            payload.request.metadata.get("session_instance_id") or payload.request_id
         )
+        audio_feature_keys = (
+            [
+                _contextualize_cache_key(key, target_sr=audio_target_sr)
+                for key in raw_audio_item_cache_keys
+            ]
+            if isinstance(inputs, dict)
+            and raw_audio_item_cache_keys is not None
+            and len(raw_audios) == len(audios)
+            and not audio_from_video
+            else None
+        )
+        if (
+            audio_feature_keys
+            and all(audio_feature_keys)
+            and hasattr(self, "_cached_audio_features")
+        ):
+            with self._cached_audio_features.scope(media_owner, audio_feature_keys):
+                hf_inputs = self.processor(
+                    text=processor_text if use_blueprint else prompt_text,
+                    images=images or None,
+                    videos=videos or None,
+                    audio=audios or None,
+                    add_special_tokens=False,
+                    return_tensors="pt",
+                    **processor_kwargs,
+                )
+        else:
+            hf_inputs = self.processor(
+                text=processor_text if use_blueprint else prompt_text,
+                images=images or None,
+                videos=videos or None,
+                audio=audios or None,
+                add_special_tokens=False,
+                return_tensors="pt",
+                **processor_kwargs,
+            )
 
         if use_blueprint:
             dynamic_ids = hf_inputs["input_ids"][0]
@@ -1279,6 +1392,15 @@ class Qwen3OmniPreprocessor:
             )
         if contextualized_audio_cache_key:
             audio_encoder_inputs["cache_key"] = contextualized_audio_cache_key
+        if raw_audio_prefix_cache_keys and not audio_from_video:
+            audio_encoder_inputs["audio_prefix_cache_keys"] = [
+                _contextualize_cache_key(key, target_sr=audio_target_sr)
+                for key in raw_audio_prefix_cache_keys
+            ]
+            audio_encoder_inputs["audio_item_cache_keys"] = [
+                _contextualize_cache_key(key, target_sr=audio_target_sr)
+                for key in raw_audio_item_cache_keys
+            ]
 
         encoder_inputs: dict[str, dict[str, Any]] = {}
         image_encoder_inputs = {

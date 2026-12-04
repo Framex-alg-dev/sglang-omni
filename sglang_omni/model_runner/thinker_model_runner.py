@@ -169,7 +169,15 @@ class ThinkerModelRunner(ModelRunner):
                 if embeds is None:
                     continue
                 match_id = pad_values.get(modality, token_id)
-                mask = req_input_ids == match_id
+                if modality == "audio" and omni_inputs.get("audio_pad_values"):
+                    audio_pad_values = torch.as_tensor(
+                        omni_inputs["audio_pad_values"],
+                        dtype=req_input_ids.dtype,
+                        device=device,
+                    )
+                    mask = torch.isin(req_input_ids, audio_pad_values)
+                else:
+                    mask = req_input_ids == match_id
                 if not mask.any():
                     continue
                 n_tokens = int(mask.sum().item())

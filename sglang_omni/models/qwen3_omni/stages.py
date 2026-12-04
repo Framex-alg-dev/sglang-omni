@@ -189,9 +189,18 @@ def _run_single_encoder_payload(
         if result is None:
             model_started = time.perf_counter()
             with torch.no_grad():
-                result = model(**request.model_inputs)
+                incremental = (
+                    _encode_audio_suffix_from_cache(request, model=model, cache=cache)
+                    if stage_name == AUDIO_STAGE
+                    else None
+                )
+                result = (
+                    incremental
+                    if incremental is not None
+                    else model(**request.model_inputs)
+                )
             model_ms = (time.perf_counter() - model_started) * 1000.0
-            cache_status = "compute"
+            cache_status = "incremental" if incremental is not None else "compute"
             _store_cached_encoder_output(
                 request=request,
                 request_id=payload.request_id,
@@ -438,6 +447,76 @@ def _store_cached_encoder_output(
         input_bytes=_nested_tensor_bytes(request.model_inputs),
         output_bytes=_nested_tensor_bytes(result),
     )
+
+
+def _encode_audio_suffix_from_cache(request, *, model, cache):
+    """Reuse a previous audio-list prefix and encode only newly appended rows."""
+    keys = request.audio_prefix_cache_keys
+    inputs = request.model_inputs
+    features = inputs.get("input_features")
+    mask = inputs.get("feature_attention_mask")
+    lengths = inputs.get("audio_feature_lengths")
+    if (
+        cache is None
+        or not isinstance(keys, list)
+        or not isinstance(features, torch.Tensor)
+        or not isinstance(lengths, torch.Tensor)
+        or features.ndim != 3
+        or lengths.ndim != 1
+        or features.shape[0] != lengths.numel()
+        or (
+            mask is not None
+            and (not isinstance(mask, torch.Tensor) or mask.shape[0] != lengths.numel())
+        )
+        or len(keys) != lengths.numel()
+    ):
+        return None
+    for prefix_rows in range(len(keys) - 1, 0, -1):
+        previous = cache.get(keys[prefix_rows - 1])
+        if not isinstance(previous, dict):
+            continue
+        old_lengths = previous.get("audio_feature_lengths")
+        old_output_lengths = previous.get("audio_output_lengths")
+        old_embeds = previous.get("audio_embeds")
+        if (
+            not isinstance(old_lengths, torch.Tensor)
+            or not isinstance(old_output_lengths, torch.Tensor)
+            or not isinstance(old_embeds, torch.Tensor)
+            or old_lengths.numel() != prefix_rows
+            or old_output_lengths.numel() != prefix_rows
+            or not torch.equal(old_lengths.cpu(), lengths[:prefix_rows].cpu())
+            or int(old_output_lengths.sum().item()) != old_embeds.shape[0]
+        ):
+            continue
+        suffix = model(
+            input_features=features[prefix_rows:],
+            feature_attention_mask=mask[prefix_rows:] if mask is not None else None,
+            audio_feature_lengths=lengths[prefix_rows:],
+        )
+        new_embeds = suffix["audio_embeds"]
+        new_lengths = suffix["audio_feature_lengths"]
+        new_output_lengths = suffix["audio_output_lengths"]
+        return {
+            "audio_embeds": torch.cat(
+                [old_embeds.to(device=new_embeds.device, dtype=new_embeds.dtype), new_embeds],
+                dim=0,
+            ),
+            "audio_feature_lengths": torch.cat(
+                [old_lengths.to(device=new_lengths.device, dtype=new_lengths.dtype), new_lengths],
+                dim=0,
+            ),
+            "audio_output_lengths": torch.cat(
+                [
+                    old_output_lengths.to(
+                        device=new_output_lengths.device,
+                        dtype=new_output_lengths.dtype,
+                    ),
+                    new_output_lengths,
+                ],
+                dim=0,
+            ),
+        }
+    return None
 
 
 def _grid_visual_tokens(grid: Any, merge: int) -> int:
@@ -939,7 +1018,7 @@ def create_preprocessing_executor(
     async def _preprocess(payload: StagePayload) -> StagePayload:
         return await preprocessor(payload)
 
-    return SimpleScheduler(_preprocess, release_session_callback=preprocessor._action_context_cache.release_session)
+    return SimpleScheduler(_preprocess, release_session_callback=preprocessor.release_session)
 
 
 def create_aggregate_executor():

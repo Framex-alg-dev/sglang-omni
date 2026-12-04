@@ -12,6 +12,7 @@ import torch
 import typer
 
 import sglang_omni.models.qwen3_omni.stages as qwen_stages
+from sglang_omni.model_runner.thinker_model_runner import ThinkerModelRunner
 from sglang_omni.cli.serve import (
     apply_encoder_mem_reserve_cli_override,
     apply_mem_fraction_cli_overrides,
@@ -48,6 +49,10 @@ from sglang_omni.models.qwen3_omni.request_builders import (
     resolve_preprocessing_next_stages,
 )
 from sglang_omni.proto import OmniRequest, StagePayload
+from sglang_omni.preprocessing.audio import (
+    compute_audio_cache_key,
+    compute_audio_prefix_cache_keys,
+)
 from sglang_omni.scheduling.sglang_backend.server_args_builder import (
     apply_encoder_mem_reserve,
     build_sglang_server_args,
@@ -59,6 +64,79 @@ from tests.unit_test.fixtures.qwen_fakes import (
     make_qwen_payload,
     make_qwen_state,
 )
+
+
+def test_audio_history_prefix_keys_match_existing_group_keys() -> None:
+    clips = [b"first", b"second", b"third"]
+    keys = compute_audio_prefix_cache_keys(clips)
+    assert keys == [compute_audio_cache_key(clips[:i]) for i in range(1, 4)]
+
+
+def test_audio_encoder_reuses_cached_prefix_rows() -> None:
+    old = {
+        "audio_embeds": torch.ones((2, 2)),
+        "audio_feature_lengths": torch.tensor([2]),
+        "audio_output_lengths": torch.tensor([2]),
+    }
+    cache = SimpleNamespace(get=lambda key: old if key == "prefix" else None)
+    calls = []
+
+    def model(**kwargs):
+        calls.append(kwargs)
+        return {
+            "audio_embeds": torch.full((1, 2), 2.0),
+            "audio_feature_lengths": torch.tensor([3]),
+            "audio_output_lengths": torch.tensor([1]),
+        }
+
+    request = SimpleNamespace(
+        audio_prefix_cache_keys=["prefix", "whole"],
+        model_inputs={
+            "input_features": torch.ones((2, 4, 3)),
+            "feature_attention_mask": torch.ones((2, 3), dtype=torch.bool),
+            "audio_feature_lengths": torch.tensor([2, 3]),
+        },
+    )
+    result = qwen_stages._encode_audio_suffix_from_cache(
+        request, model=model, cache=cache
+    )
+    assert len(calls) == 1
+    assert calls[0]["input_features"].shape[0] == 1
+    assert result["audio_embeds"].tolist() == [[1.0, 1.0], [1.0, 1.0], [2.0, 2.0]]
+    assert result["audio_output_lengths"].tolist() == [2, 1]
+
+    request.model_inputs["audio_feature_lengths"][0] = 7
+    assert qwen_stages._encode_audio_suffix_from_cache(
+        request, model=model, cache=cache
+    ) is None
+    assert len(calls) == 1
+
+
+def test_qwen_model_runner_injects_segmented_audio_pads() -> None:
+    class Embed:
+        num_embeddings = 10
+
+        def __call__(self, ids):
+            return torch.zeros((ids.shape[0], 2), dtype=torch.float32)
+
+    runner = ThinkerModelRunner.__new__(ThinkerModelRunner)
+    runner._embed_tokens = Embed()
+    runner._image_token_id = 5
+    runner._video_token_id = 6
+    runner._audio_token_id = 7
+    req = SimpleNamespace(
+        omni_model_inputs={
+            "audio_embeds": torch.tensor([[1.0, 1.0], [2.0, 2.0]]),
+            "audio_pad_values": [1001, 1002],
+        },
+        _omni_consumed=None,
+        inflight_middle_chunks=0,
+    )
+    embeds, _, _ = runner._inject_multimodal_embeds(
+        SimpleNamespace(input_ids=torch.tensor([1, 1001, 2, 1002]), extend_seq_lens_cpu=[4]),
+        SimpleNamespace(reqs=[req]),
+    )
+    assert embeds.tolist() == [[0.0, 0.0], [1.0, 1.0], [0.0, 0.0], [2.0, 2.0]]
 
 
 @pytest.mark.parametrize(
@@ -1592,6 +1670,55 @@ def test_qwen_sglang_request_hashes_media_tokens_without_changing_mrope_ids(
     assert pad_values["audio"] >= 256
     assert int(req_data.input_ids[1]) == pad_values["audio"]
     assert captured["input_ids"].tolist() == input_ids.tolist()
+
+
+def test_audio_segment_identity_keeps_old_prefill_tokens_when_appending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "sglang.srt.sampling.sampling_params.SamplingParams.normalize",
+        lambda self, tokenizer: None,
+    )
+    monkeypatch.setattr(
+        "sglang.srt.sampling.sampling_params.SamplingParams.verify",
+        lambda self, vocab_size: None,
+    )
+    monkeypatch.setattr(
+        "sglang_omni.models.qwen3_omni.request_builders._compute_mrope_positions",
+        lambda *args: None,
+    )
+    config = SimpleNamespace(image_token_id=55, video_token_id=66, audio_token_id=77)
+
+    def build(keys, lengths, group):
+        ids = torch.tensor([10, 77, 77, 11, 77, 12][: 3 + sum(lengths)], dtype=torch.long)
+        if len(keys) == 1:
+            ids = torch.tensor([10, 77, 77, 11], dtype=torch.long)
+        state = make_qwen_state(
+            prompt={"input_ids": ids, "attention_mask": torch.ones_like(ids)},
+            thinker_inputs={
+                "model_inputs": {"audio_embeds": torch.ones((sum(lengths), 4))},
+                "media_cache_keys": {"audio": group},
+                "audio_cache_segments": {
+                    "keys": keys,
+                    "lengths": torch.tensor(lengths),
+                },
+            },
+        )
+        return build_sglang_thinker_request(
+            state,
+            params={"max_new_tokens": 3},
+            tokenizer=FakeQwenTokenizer(),
+            vocab_size=256,
+            request_id="rid-audio",
+            thinker_config=config,
+        )
+
+    before = build(["clip-a"], [2], "group-before")
+    after = build(["clip-a", "clip-b"], [2, 1], "group-after")
+    assert before.input_ids[:4].tolist() == after.input_ids[:4].tolist()
+    assert after.input_ids[1] == after.input_ids[2]
+    assert after.input_ids[4] != after.input_ids[1]
+    assert len(after.req.omni_model_inputs["audio_pad_values"]) == 2
 
 
 def test_qwen_output_logprobs_preserve_radix_prefix_matching(
