@@ -1,0 +1,157 @@
+{
+  "deployment": {
+    "revision": "30e8226ff9f69fe7b72ba22214d4cbc6efcff0f1",
+    "service_role": "reply",
+    "pipeline_class": "Qwen3OmniPipelineConfig",
+    "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+    "checkpoint": "same Qwen3-Omni FP8 weights as prior runs",
+    "chunked_prefill_size": 8192,
+    "max_running_requests": 4,
+    "prefill_cuda_graph": false,
+    "decode_cuda_graph": true,
+    "scoped_radix_cache": true
+  },
+  "warmup_runs": [
+    {
+      "workload": "warmup_audio_history",
+      "historical_turns": 50,
+      "clips": 101,
+      "input_audio_s": 299.235,
+      "full_upload_and_ready_ms": 39.5,
+      "first_text_packet_after_commit_ms": 1621.4,
+      "done_after_commit_ms": 1804.3,
+      "prompt_tokens": 7530,
+      "completion_tokens": 26,
+      "finish_reason": "stop"
+    },
+    {
+      "workload": "warmup_text_history",
+      "historical_turns": 50,
+      "clips": 1,
+      "input_audio_s": 0.87,
+      "full_upload_and_ready_ms": 0.3,
+      "first_text_packet_after_commit_ms": 215.1,
+      "done_after_commit_ms": 545.1,
+      "prompt_tokens": 5314,
+      "completion_tokens": 48,
+      "finish_reason": "length"
+    }
+  ],
+  "historical_turns": 50,
+  "runs_per_mode": 3,
+  "max_output_tokens": 48,
+  "runs": {
+    "audio_history": [
+      {
+        "workload": "audio_history_1",
+        "historical_turns": 50,
+        "clips": 101,
+        "input_audio_s": 299.235,
+        "full_upload_and_ready_ms": 31.1,
+        "first_text_packet_after_commit_ms": 1007.9,
+        "done_after_commit_ms": 1087.7,
+        "prompt_tokens": 7530,
+        "completion_tokens": 12,
+        "finish_reason": "stop"
+      },
+      {
+        "workload": "audio_history_2",
+        "historical_turns": 50,
+        "clips": 101,
+        "input_audio_s": 299.235,
+        "full_upload_and_ready_ms": 31.4,
+        "first_text_packet_after_commit_ms": 996.8,
+        "done_after_commit_ms": 1098.7,
+        "prompt_tokens": 7530,
+        "completion_tokens": 15,
+        "finish_reason": "stop"
+      },
+      {
+        "workload": "audio_history_3",
+        "historical_turns": 50,
+        "clips": 101,
+        "input_audio_s": 299.235,
+        "full_upload_and_ready_ms": 29.3,
+        "first_text_packet_after_commit_ms": 987.7,
+        "done_after_commit_ms": 1169.1,
+        "prompt_tokens": 7530,
+        "completion_tokens": 26,
+        "finish_reason": "stop"
+      }
+    ],
+    "text_history": [
+      {
+        "workload": "text_history_1",
+        "historical_turns": 50,
+        "clips": 1,
+        "input_audio_s": 0.87,
+        "full_upload_and_ready_ms": 0.4,
+        "first_text_packet_after_commit_ms": 216.5,
+        "done_after_commit_ms": 546.4,
+        "prompt_tokens": 5314,
+        "completion_tokens": 48,
+        "finish_reason": "length"
+      },
+      {
+        "workload": "text_history_2",
+        "historical_turns": 50,
+        "clips": 1,
+        "input_audio_s": 0.87,
+        "full_upload_and_ready_ms": 0.3,
+        "first_text_packet_after_commit_ms": 212.9,
+        "done_after_commit_ms": 543.1,
+        "prompt_tokens": 5314,
+        "completion_tokens": 48,
+        "finish_reason": "length"
+      },
+      {
+        "workload": "text_history_3",
+        "historical_turns": 50,
+        "clips": 1,
+        "input_audio_s": 0.87,
+        "full_upload_and_ready_ms": 0.4,
+        "first_text_packet_after_commit_ms": 217.3,
+        "done_after_commit_ms": 546.5,
+        "prompt_tokens": 5314,
+        "completion_tokens": 48,
+        "finish_reason": "length"
+      }
+    ]
+  },
+  "summary": {
+    "audio_history": {
+      "first_text_packet_after_commit_ms": {
+        "min": 987.7,
+        "median": 996.8,
+        "max": 1007.9
+      },
+      "done_after_commit_ms": {
+        "min": 1087.7,
+        "median": 1098.7,
+        "max": 1169.1
+      },
+      "prompt_tokens": {
+        "min": 7530,
+        "median": 7530,
+        "max": 7530
+      }
+    },
+    "text_history": {
+      "first_text_packet_after_commit_ms": {
+        "min": 212.9,
+        "median": 216.5,
+        "max": 217.3
+      },
+      "done_after_commit_ms": {
+        "min": 543.1,
+        "median": 546.4,
+        "max": 546.5
+      },
+      "prompt_tokens": {
+        "min": 5314,
+        "median": 5314,
+        "max": 5314
+      }
+    }
+  }
+}
