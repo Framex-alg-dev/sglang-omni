@@ -1,0 +1,44 @@
+config_cls: Qwen3OmniSpeechColocatedPipelineConfig
+name: qwen3-omni-reply-audio-fp8
+model_path: /model
+
+runtime_overrides:
+  thinker:
+    server_args_overrides:
+      chunked_prefill_size: 1024
+      max_running_requests: 2
+      disable_cuda_graph: true
+  talker_ar:
+    server_args_overrides:
+      max_running_requests: 2
+      disable_cuda_graph: true
+  audio_encoder:
+    max_batch_wait_ms: 0
+  image_encoder:
+    max_batch_wait_ms: 0
+
+stage_overrides:
+  preprocessing:
+    runtime:
+      max_seq_len: 16384
+  image_encoder:
+    runtime:
+      resources:
+        total_gpu_memory_fraction: 0.035
+  audio_encoder:
+    runtime:
+      resources:
+        total_gpu_memory_fraction: 0.035
+  thinker:
+    runtime:
+      max_seq_len: 16384
+      resources:
+        total_gpu_memory_fraction: 0.70
+  talker_ar:
+    runtime:
+      resources:
+        total_gpu_memory_fraction: 0.14
+  code2wav:
+    runtime:
+      resources:
+        total_gpu_memory_fraction: 0.025

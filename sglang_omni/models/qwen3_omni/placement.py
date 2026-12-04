@@ -10,6 +10,7 @@ _SPEECH_STAGE_ORDER = (
     "image_encoder",
     "audio_encoder",
     "mm_aggregate",
+    "encoder_prefetch_done",
     "thinker",
     "action_score",
     "decode",
