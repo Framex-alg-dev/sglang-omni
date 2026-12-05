@@ -91,3 +91,33 @@ def test_custom_omni_forward_publishes_sglang_forward_context():
     )
 
     assert result.logits_output == "logits"
+
+
+def test_audio_prefix_and_partial_chunks_match_uncached_forward():
+    runner = ThinkerModelRunner.__new__(ThinkerModelRunner)
+    runner._embed_tokens = torch.nn.Embedding(32, 1)
+    runner._audio_token_id, runner._image_token_id, runner._video_token_id = 8, 9, 10
+    for history, current, pads in [(41, 42, [41, 42]), (41, 41, None), (8, 8, None)]:
+        ids = [1, history, history, 2, current, current, 3]
+        inputs = {"audio_embeds": torch.tensor([[11.], [12.], [21.], [22.]])}
+        if pads:
+            inputs["audio_pad_values"] = pads
+        else:
+            inputs["pad_values"] = {"audio": history}
+        def inject(start, stop, consumed=None):
+            req = SimpleNamespace(origin_input_ids=ids, omni_model_inputs=inputs,
+                                  _omni_consumed=consumed, inflight_middle_chunks=1)
+            batch = SimpleNamespace(input_ids=torch.tensor(ids[start:stop]),
+                                    extend_seq_lens_cpu=[stop-start],
+                                    extend_prefix_lens_cpu=[start])
+            out, _, _ = runner._inject_multimodal_embeds(batch, SimpleNamespace(reqs=[req]))
+            return out, req._omni_consumed
+
+        full, _ = inject(0, len(ids))
+        assert full[[1, 2, 4, 5], 0].tolist() == [11, 12, 21, 22]
+        for start in (2, 4, 5):
+            suffix, _ = inject(start, len(ids))
+            torch.testing.assert_close(suffix, full[start:])
+        first, consumed = inject(2, 5)
+        last, _ = inject(5, len(ids), consumed)
+        torch.testing.assert_close(torch.cat([first, last]), full[2:])

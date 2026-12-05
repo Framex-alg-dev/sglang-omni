@@ -182,6 +182,16 @@ class ThinkerModelRunner(ModelRunner):
                     continue
                 n_tokens = int(mask.sum().item())
                 offset = consumed.get(modality, 0)
+                if modality == "audio":
+                    # Embeddings cover the full prompt, whereas this forward
+                    # only sees the current extend chunk after the KV prefix.
+                    prefix_len = forward_batch.extend_prefix_lens_cpu[i]
+                    audio_ids = set(omni_inputs.get("audio_pad_values") or [match_id])
+                    offset = sum(
+                        token in audio_ids for token in req.origin_input_ids[:prefix_len]
+                    )
+                    if offset + n_tokens > embeds.shape[0]:
+                        raise ValueError("Audio token positions exceed available embeddings")
                 chunk_offsets[modality] = (offset, n_tokens)
                 chunk_embeds = embeds[offset : offset + n_tokens].to(
                     device=device, dtype=input_embeds.dtype
