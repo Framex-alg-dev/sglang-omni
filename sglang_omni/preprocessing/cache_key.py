@@ -252,3 +252,30 @@ def compute_media_cache_key(items: Any, *, prefix: str) -> str | None:
         parts.append(part)
 
     return f"{prefix}:{_hash_joined(parts)}"
+
+
+def compute_media_prefix_cache_keys(items: Any, *, prefix: str) -> list[str] | None:
+    """Return the existing group key for every nonempty prefix in one pass."""
+    result = compute_media_prefix_and_item_cache_keys(items, prefix=prefix)
+    return result[0] if result else None
+
+
+def compute_media_prefix_and_item_cache_keys(
+    items: Any, *, prefix: str
+) -> tuple[list[str], list[str]] | None:
+    """Hash each item once for both growing-prefix and individual keys."""
+    if not isinstance(items, list) or not items:
+        return None
+    digest = xxhash.xxh3_64()
+    prefix_keys: list[str] = []
+    item_keys: list[str] = []
+    for index, item in enumerate(items):
+        part = hash_media_item(item)
+        if part is None:
+            return None
+        if index:
+            digest.update(b"|")
+        digest.update(part.encode("utf-8"))
+        prefix_keys.append(f"{prefix}:{digest.hexdigest()}")
+        item_keys.append(f"{prefix}:{_hash_joined([part])}")
+    return prefix_keys, item_keys

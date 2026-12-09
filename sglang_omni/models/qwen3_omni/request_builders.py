@@ -327,6 +327,7 @@ class EncoderRequestData:
     model_inputs: dict[str, Any]
     cache_key: str | None = None
     skip_result: dict[str, Any] | None = None
+    audio_prefix_cache_keys: list[str] | None = None
 
 
 def build_encoder_request(
@@ -343,11 +344,13 @@ def build_encoder_request(
         )
     cache_key = inputs.get("cache_key")
     model_inputs = {
-        k: v for k, v in inputs.items() if k not in ("cache_key", "_active")
+        k: v for k, v in inputs.items()
+        if k not in ("cache_key", "_active", "audio_prefix_cache_keys", "audio_item_cache_keys")
     }
     return EncoderRequestData(
         model_inputs=model_inputs,
         cache_key=str(cache_key) if cache_key is not None else None,
+        audio_prefix_cache_keys=inputs.get("audio_prefix_cache_keys"),
     )
 
 
@@ -500,6 +503,8 @@ def _project_encoder_input_metadata(
         cache_key = stage_inputs.get("cache_key")
         if cache_key is not None:
             stage_metadata["cache_key"] = cache_key
+        if stage_name == AUDIO_STAGE and stage_inputs.get("audio_item_cache_keys"):
+            stage_metadata["audio_item_cache_keys"] = stage_inputs["audio_item_cache_keys"]
         if stage_inputs.get("_skip"):
             stage_metadata["_skip"] = True
         elif _is_active_encoder_branch(stage_name, stage_inputs):
@@ -696,11 +701,38 @@ def build_sglang_thinker_request(
         model_inputs = {
             k: v
             for k, v in thinker_inputs.items()
-            if k not in ("capture_model_output_keys", "media_cache_keys")
+            if k not in (
+                "capture_model_output_keys",
+                "media_cache_keys",
+                "audio_cache_segments",
+            )
         }
     capture_keys = thinker_inputs.get("capture_model_output_keys", ())
     media_cache_keys = thinker_inputs.get("media_cache_keys", {})
+    audio_segments = thinker_inputs.get("audio_cache_segments")
     pad_values: dict[str, int] = {}
+    audio_pad_values: list[int] | None = None
+    if isinstance(audio_segments, dict) and thinker_config is not None:
+        segment_keys = audio_segments.get("keys")
+        segment_lengths = audio_segments.get("lengths")
+        if (
+            isinstance(segment_keys, list)
+            and segment_keys
+            and all(isinstance(key, str) and key for key in segment_keys)
+            and isinstance(segment_lengths, torch.Tensor)
+            and segment_lengths.numel() == len(segment_keys)
+        ):
+            lengths = [int(value) for value in segment_lengths.tolist()]
+            audio_positions = torch.where(input_ids == thinker_config.audio_token_id)[0]
+            if all(length > 0 for length in lengths) and sum(lengths) == audio_positions.numel():
+                input_ids = input_ids.clone()
+                audio_pad_values = []
+                cursor = 0
+                for key, length in zip(segment_keys, lengths):
+                    pad_val = vocab_size + xxhash.xxh3_64(key.encode()).intdigest() % (1 << 62)
+                    input_ids[audio_positions[cursor : cursor + length]] = pad_val
+                    audio_pad_values.append(pad_val)
+                    cursor += length
     if media_cache_keys and thinker_config is not None:
         token_id_map: dict[int, int] = {}
         for modality, orig_token_id in [
@@ -709,7 +741,7 @@ def build_sglang_thinker_request(
             ("audio", thinker_config.audio_token_id),
         ]:
             cache_key = media_cache_keys.get(modality)
-            if cache_key is None:
+            if cache_key is None or (modality == "audio" and audio_pad_values is not None):
                 continue
             h = xxhash.xxh3_64(cache_key.encode()).intdigest()
             pad_val = vocab_size + h % (1 << 62)
@@ -721,6 +753,8 @@ def build_sglang_thinker_request(
                 input_ids[input_ids == orig_id] = pad_val
         if pad_values:
             model_inputs["pad_values"] = pad_values
+    if audio_pad_values is not None:
+        model_inputs["audio_pad_values"] = audio_pad_values
     if "attention_mask" in model_inputs:
         model_inputs.pop("attention_mask", None)
     input_ids_list = input_ids.to(dtype=torch.long).tolist()
