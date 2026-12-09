@@ -35,6 +35,7 @@ from sglang_omni.serve.openai_api import (
 )
 from sglang_omni.serve.protocol import ChatCompletionRequest, CreateSpeechRequest
 from sglang_omni.serve.speech_service import SpeechRequestValidator
+from sglang_omni.serve.streaming_request import REPLY_FAILURE_LOGGED_CLOSE_REASON
 from tests.unit_test.fixtures.pipeline_fakes import RecordingCoordinatorControlPlane
 
 MODEL_FAMILIES = {
@@ -868,6 +869,44 @@ def test_chat_websocket_accepts_binary_media_then_commits() -> None:
     assert model.requests[0].metadata["images"][0].startswith(
         "data:image/jpeg;base64,"
     )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_reply_websocket_marks_its_logged_terminal_failure(monkeypatch, stream) -> None:
+    events = []
+    monkeypatch.setattr(
+        "sglang_omni.serve.openai_api.emit_service_event",
+        lambda *args, **fields: events.append((args, fields)),
+    )
+    client = TestClient(create_app(_fault_client("qwen3-omni"), model_name="qwen3-omni"))
+    with client.websocket_connect("/v1/chat/completions/realtime") as socket:
+        socket.send_json({
+            "type": "request.start",
+            "contract_version": 2,
+            "request_id": "reply-fault",
+            "payload": {
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": stream,
+            },
+        })
+        assert socket.receive_json()["type"] == "request.ready"
+        socket.send_json({"type": "request.commit", "request_id": "reply-fault"})
+        if stream:
+            message = socket.receive()
+            while message["type"] == "websocket.send":
+                assert json.loads(message["text"])["type"] == "response.delta"
+                message = socket.receive()
+            assert message["type"] == "websocket.close"
+            assert message["code"] == 1011
+            assert message["reason"] == REPLY_FAILURE_LOGGED_CLOSE_REASON
+        else:
+            error = socket.receive_json()
+            assert error["code"] == "invalid_request"
+            assert error["upstream_logged_failure"] is True
+            assert socket.receive()["code"] == 4400
+    terminal, = [fields for (_, name), fields in events if name == "inference.failed"]
+    assert terminal["status"] == 500
+    assert terminal["level"] == logging.ERROR
 
 
 def test_chat_websocket_logs_final_model_input_without_binary_media(

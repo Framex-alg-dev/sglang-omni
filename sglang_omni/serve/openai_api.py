@@ -820,6 +820,7 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
     """Receive one multimodal completion through binary-media WebSocket frames."""
 
     from sglang_omni.serve.streaming_request import (
+        REPLY_FAILURE_LOGGED_CLOSE_REASON,
         inject_openai_media,
         receive_streamed_request,
         run_until_websocket_disconnect,
@@ -1107,29 +1108,31 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
             close_reason = "peer_disconnected"
             return
         except HTTPException as exc:
-            close_reason = "invalid_request"
+            server_error = exc.status_code >= 500
+            close_reason = "internal_error" if server_error else "invalid_request"
             emit_service_event(
                 "omni-reply-worker",
                 "inference.failed",
-                level=logging.WARNING,
+                level=logging.ERROR if server_error else logging.WARNING,
                 logger_name=__name__,
                 request_id=trace_request_id,
                 root_session_id=root_session_id,
                 turn_id=turn_id,
                 operation="chat_completion_realtime",
                 operation_id=logged_operation_id,
-                status=400,
+                status=exc.status_code if server_error else 400,
                 duration_ms=round((time.perf_counter() - started) * 1000, 3),
                 error_type=type(exc).__name__,
             )
-            await websocket.send_json(
-                {
-                    "type": "error",
-                    "request_id": outer_request_id,
-                    "code": "invalid_request",
-                    "detail": str(exc.detail),
-                }
-            )
+            error_response: dict[str, Any] = {
+                "type": "error",
+                "request_id": outer_request_id,
+                "code": "invalid_request",
+                "detail": str(exc.detail),
+            }
+            if server_error:
+                error_response["upstream_logged_failure"] = True
+            await websocket.send_json(error_response)
             await websocket.close(code=4400)
         except ValueError as exc:
             close_reason = "invalid_request"
@@ -1174,7 +1177,9 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
             )
             logger.exception("streamed chat completion failed")
             try:
-                await websocket.close(code=1011)
+                await websocket.close(
+                    code=1011, reason=REPLY_FAILURE_LOGGED_CLOSE_REASON,
+                )
             except RuntimeError:
                 pass
         finally:
