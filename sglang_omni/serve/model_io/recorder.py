@@ -28,6 +28,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from sglang_omni.serve.model_io.spool import DEFAULT_MAX_BYTES, tree_bytes
 from sglang_omni.utils.framex_service_logs import emit_service_event, valid_correlation_id
 
 logger = logging.getLogger(__name__)
@@ -200,7 +201,7 @@ class ModelIORecorder:
     """A bounded, fail-open local recorder for one Omni model stage."""
 
     def __init__(
-        self, root: Path | None, *, queue_size: int = 128, max_bytes: int = 8 * 1024**3
+        self, root: Path | None, *, queue_size: int = 128, max_bytes: int = DEFAULT_MAX_BYTES
     ) -> None:
         self.root = root
         self.max_bytes = max_bytes
@@ -369,7 +370,7 @@ class ModelIORecorder:
             or time.monotonic() >= self._usage_refresh_at
             or self.max_bytes - margin <= used < self.max_bytes
         ):
-            used = _tree_bytes(self.root)
+            used = tree_bytes(self.root)
             self._spool_bytes = used
             self._usage_refresh_at = time.monotonic() + _USAGE_REFRESH_SECONDS
         return used >= self.max_bytes
@@ -519,25 +520,6 @@ class ModelIORecorder:
             logger.exception("model I/O archive event emission failed")
 
 
-def _tree_bytes(root: Path) -> int:
-    total = 0
-    pending: list[str | Path] = [root]
-    while pending:
-        try:
-            with os.scandir(pending.pop()) as entries:
-                for entry in entries:
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            pending.append(entry.path)
-                        elif entry.is_file(follow_symlinks=False):
-                            total += entry.stat(follow_symlinks=False).st_size
-                    except FileNotFoundError:
-                        continue
-        except FileNotFoundError:
-            continue
-    return total
-
-
 _RECORDERS: dict[str, ModelIORecorder] = {}
 _RECORDERS_LOCK = threading.Lock()
 
@@ -554,7 +536,7 @@ def get_model_io_recorder(stage: str) -> ModelIORecorder:
             root = Path(raw_root) if raw_root else None
             queue_size = int(os.environ.get("SGLANG_OMNI_MODEL_IO_QUEUE_SIZE", "128"))
             max_bytes = int(
-                os.environ.get("SGLANG_OMNI_MODEL_IO_MAX_BYTES", str(8 * 1024**3))
+                os.environ.get("SGLANG_OMNI_MODEL_IO_MAX_BYTES", str(DEFAULT_MAX_BYTES))
             )
             recorder = ModelIORecorder(
                 root, queue_size=max(1, queue_size), max_bytes=max_bytes

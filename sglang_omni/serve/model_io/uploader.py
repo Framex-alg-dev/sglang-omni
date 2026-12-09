@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import tempfile
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from sglang_omni.serve.model_io.spool import DEFAULT_MAX_BYTES, tree_bytes
 from sglang_omni.utils.framex_service_logs import (
     configure_service_logging,
     emit_service_event,
@@ -23,6 +25,10 @@ from sglang_omni.utils.framex_service_logs import (
 )
 
 logger = logging.getLogger(__name__)
+
+_CAPACITY_HIGH_PERCENT = 85
+_CAPACITY_LOW_PERCENT = 70
+_PRUNED_PREFIX = ".cos-pruned-"
 
 
 def _atomic_json(path: Path, value: Any) -> None:
@@ -134,6 +140,93 @@ def _emit(stage: str, event: str, manifest: dict[str, Any], **fields: Any) -> No
         logger.exception("COS model I/O status log emission failed")
 
 
+def _uploaded_at(ready: Path, marker: Path, bucket: str) -> float:
+    receipt = json.loads(marker.read_text())
+    ready_value = json.loads(ready.read_text())
+    uploaded_at = receipt["uploaded_at"]
+    manifest_key = receipt["manifest_key"]
+    manifest_sha = ready_value["manifest_sha256"]
+    if (
+        ready_value.get("schema_version") != "omni-model-io-ready.v1"
+        or receipt["bucket"] != bucket
+        or not isinstance(manifest_key, str)
+        or not manifest_key.endswith(".manifest.json")
+        or not isinstance(manifest_sha, str)
+        or len(manifest_sha) != 64
+        or receipt["manifest_sha256"] != manifest_sha
+        or receipt["object_count"] != ready_value["object_count"]
+        or receipt["total_bytes"] != ready_value["total_bytes"]
+        or not isinstance(uploaded_at, (int, float))
+        or not math.isfinite(uploaded_at)
+    ):
+        raise ValueError("invalid COS upload receipt")
+    return uploaded_at
+
+
+def _remove_pruned_copy(path: Path) -> bool:
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        logger.warning("could not remove pruned model I/O archive call=%s", path.name)
+        return False
+    return True
+
+
+def _prune_uploaded(
+    root: Path,
+    uploaded: dict[Path, tuple[float, int]],
+    *,
+    now: float,
+    retention_seconds: float,
+    max_bytes: int,
+    pressure_active: bool = False,
+) -> tuple[int, bool]:
+    if not uploaded:
+        return 0, pressure_active
+    high = max(1, (max_bytes * _CAPACITY_HIGH_PERCENT + 99) // 100)
+    low = max_bytes * _CAPACITY_LOW_PERCENT // 100
+    used = tree_bytes(root) if max_bytes > 0 else 0
+    pressure = max_bytes > 0 and (pressure_active or used >= high)
+    capacity_pruned = 0
+    removed = 0
+    expired = {
+        path for path, (timestamp, _) in uploaded.items()
+        if now - timestamp >= retention_seconds
+    }
+    # Age retention is based on COS commit time. Capacity eviction follows
+    # local archive age, even if an older bundle took longer to upload.
+    candidates = sorted(uploaded, key=lambda path: (path not in expired, uploaded[path][1]))
+    for call_dir in candidates:
+        if call_dir not in expired and (not pressure or used <= low):
+            break
+
+        # The rename commits the local eviction. A later pass can finish
+        # removal if the uploader stops after the rename.
+        pruned_dir = call_dir.with_name(_PRUNED_PREFIX + call_dir.name)
+        try:
+            if pruned_dir.exists():
+                raise FileExistsError(pruned_dir)
+            call_dir.rename(pruned_dir)
+        except OSError:
+            logger.warning("could not prune local model I/O archive call=%s", call_dir.name)
+            continue
+
+        uploaded.pop(call_dir)
+        reclaimed = tree_bytes(pruned_dir) if pressure else 0
+        if _remove_pruned_copy(pruned_dir):
+            used -= reclaimed
+            removed += 1
+            if call_dir not in expired:
+                capacity_pruned += 1
+
+    if capacity_pruned:
+        logger.info(
+            "model I/O capacity pruning removed=%d local_bytes_after=%d",
+            capacity_pruned, used,
+        )
+    return removed, pressure and used > low
+
+
 def upload_pending(
     root: Path,
     *,
@@ -143,6 +236,7 @@ def upload_pending(
     date_timezone: str = "Asia/Shanghai",
     now: float | None = None,
     local_retention_seconds: float = 86_400,
+    local_max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> dict[str, int]:
     root = root.resolve(strict=True)
     observed_at = time.time() if now is None else now
@@ -153,20 +247,42 @@ def upload_pending(
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return counters
-        for ready in sorted(
-            root.glob("*/dt=*/root=*/turn=*/request=*/invocation=*/ready.json")
-        ):
+        uploaded: dict[Path, tuple[float, int]] = {}
+        pending: list[Path] = []
+        for call_dir in sorted(root.glob("*/dt=*/root=*/turn=*/request=*/*")):
+            if call_dir.is_symlink() or not call_dir.is_dir() or call_dir.resolve() != call_dir:
+                continue
+            if call_dir.name.startswith(_PRUNED_PREFIX + "invocation="):
+                if _remove_pruned_copy(call_dir):
+                    counters["pruned"] += 1
+                continue
+            if not call_dir.name.startswith("invocation="):
+                continue
+            ready = call_dir / "ready.json"
+            marker = call_dir / ".cos-uploaded.json"
+            if not ready.is_file() or ready.is_symlink():
+                continue
+            if marker.exists() or marker.is_symlink():
+                try:
+                    if marker.is_symlink():
+                        raise ValueError("unsafe COS upload receipt")
+                    uploaded[call_dir] = (_uploaded_at(ready, marker, bucket), ready.stat().st_mtime_ns)
+                except (OSError, ValueError, TypeError, KeyError, OverflowError):
+                    logger.warning("invalid COS upload receipt call=%s", call_dir.name)
+                    counters["failed"] += 1
+                continue
+            pending.append(ready)
+
+        previously_uploaded = set(uploaded)
+        pruned, pressure_active = _prune_uploaded(
+            root, uploaded, now=observed_at,
+            retention_seconds=local_retention_seconds, max_bytes=local_max_bytes,
+        )
+        counters["pruned"] += pruned
+        for ready in pending:
             call_dir = ready.parent
             marker = call_dir / ".cos-uploaded.json"
             retry = call_dir / ".cos-retry.json"
-            if marker.exists():
-                receipt = json.loads(marker.read_text())
-                if observed_at - receipt["uploaded_at"] >= local_retention_seconds:
-                    shutil.rmtree(call_dir)
-                    counters["pruned"] += 1
-                else:
-                    counters["skipped"] += 1
-                continue
             state = json.loads(retry.read_text()) if retry.exists() else {}
             if observed_at < state.get("next_attempt_at", 0):
                 counters["skipped"] += 1
@@ -252,7 +368,9 @@ def upload_pending(
                     "total_bytes": ready_value["total_bytes"],
                     "uploaded_at": observed_at,
                 }
+                ready_mtime = ready.stat().st_mtime_ns
                 _atomic_json(marker, receipt)
+                uploaded[call_dir] = (observed_at, ready_mtime)
                 retry.unlink(missing_ok=True)
                 _emit(
                     stage,
@@ -290,6 +408,15 @@ def upload_pending(
                     type(exc).__name__,
                 )
                 counters["failed"] += 1
+
+        if counters["uploaded"]:
+            pruned, _ = _prune_uploaded(
+                root, uploaded, now=observed_at,
+                retention_seconds=local_retention_seconds, max_bytes=local_max_bytes,
+                pressure_active=pressure_active,
+            )
+            counters["pruned"] += pruned
+        counters["skipped"] += len(previously_uploaded.intersection(uploaded))
     return counters
 
 
@@ -315,6 +442,11 @@ def main() -> None:
     parser.add_argument("--credentials-file", type=Path)
     parser.add_argument("--interval", type=float, default=10)
     parser.add_argument("--local-retention-seconds", type=float, default=86_400)
+    parser.add_argument(
+        "--local-max-bytes", type=int,
+        default=os.getenv("SGLANG_OMNI_MODEL_IO_MAX_BYTES", str(DEFAULT_MAX_BYTES)),
+        help="shared writer spool cap; zero disables capacity pruning",
+    )
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
     if (
@@ -361,6 +493,7 @@ def main() -> None:
                 prefix=args.prefix,
                 date_timezone=args.date_timezone,
                 local_retention_seconds=args.local_retention_seconds,
+                local_max_bytes=args.local_max_bytes,
             )
             logger.info("COS model I/O upload progress %s", json.dumps(counters))
             if args.once:

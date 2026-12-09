@@ -215,7 +215,7 @@ def test_failed_bundle_is_removed_before_the_next_archive(tmp_path, monkeypatch)
 def test_spool_usage_reuses_scan_below_cap_and_rechecks_near_cap(tmp_path, monkeypatch):
     limit = 16 * 1024**3
     scans = iter((limit // 2, limit, limit // 2))
-    monkeypatch.setattr(recorder_module, "_tree_bytes", lambda _: next(scans))
+    monkeypatch.setattr(recorder_module, "tree_bytes", lambda _: next(scans))
     recorder = ModelIORecorder(None, max_bytes=limit)
     recorder.root = tmp_path
 
@@ -234,7 +234,7 @@ def test_spool_scan_excludes_symbolic_links(tmp_path):
     (direct / "ready.json").write_bytes(b"ready")
     (tmp_path / "archive-link").symlink_to(direct, target_is_directory=True)
     (tmp_path / "file-link").symlink_to(direct / "ready.json")
-    assert recorder_module._tree_bytes(tmp_path) == len(b"ready")
+    assert recorder_module.tree_bytes(tmp_path) == len(b"ready")
 
 
 def test_close_reports_timeout_without_losing_stop_request(tmp_path, monkeypatch) -> None:

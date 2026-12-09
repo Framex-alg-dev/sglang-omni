@@ -36,6 +36,13 @@ its own committed bytes between scans, and refreshes the measurement before
 admitting a write near the byte cap. A capped writer rechecks within the same
 five-second interval while it has pending records.
 
+Set the same `SGLANG_OMNI_MODEL_IO_MAX_BYTES` on the writer and uploader
+(default 8 GiB). At 85% of that limit, the uploader removes the oldest local
+copies with verified COS upload receipts until usage falls to 70% or no eligible
+copies remain. The normal age-based retention still applies. Capacity pruning
+keeps pending uploads and unfinished bundles in the spool and does not delete COS
+objects. A value of zero disables the byte cap and capacity pruning.
+
 CLS retains metadata-only `artifact.archive.*` and `artifact.upload.*` receipts
 and a correlated inference result. The local trace keeps the six model-call
 stages. Reply's CLS prompt exception records the redacted system prompts and
