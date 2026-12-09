@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
 import time
 from collections.abc import Callable
@@ -32,6 +33,7 @@ from sglang_omni.utils.framex_service_logs import (
     bind_service_log_context,
     emit_service_event,
     new_request_id,
+    valid_correlation_id,
 )
 from sglang_omni.utils.model_trace_logs import emit_model_trace
 
@@ -51,6 +53,12 @@ class _DiscontinuityWork:
 
 
 _Work = _MediaWork | _DiscontinuityWork
+
+
+class _TimelineRequestError(ValueError):
+    def __init__(self, reason_code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.reason_code = reason_code
 
 
 def create_timeline_detection_app(
@@ -83,6 +91,9 @@ def create_timeline_detection_app(
             return
         await websocket.accept()
         connection_request_id = new_request_id()
+        root_session_id: str | None = None
+        agent_session_id: str | None = None
+        phase = "session_start"
         session: TimelineDetectionSession | None = None
         worker: asyncio.Task[None] | None = None
         observation_worker: asyncio.Task[None] | None = None
@@ -156,7 +167,6 @@ def create_timeline_detection_app(
             assert session is not None
             try:
                 while True:
-                    started = time.perf_counter()
                     window = await session.next_observations()
                     context = session.output_log_context
                     with bind_service_log_context(
@@ -179,6 +189,9 @@ def create_timeline_detection_app(
                             }
                         send_started = time.perf_counter()
                         await send_json(payload)
+                        response_send_ms = round(
+                            (time.perf_counter() - send_started) * 1000.0, 3
+                        )
                         emit_model_trace(
                             "diagnostic",
                             "agent.response.sent",
@@ -201,14 +214,11 @@ def create_timeline_detection_app(
                             turn_id=context.turn_id if context else None,
                             transport="websocket",
                             agent_response=payload,
-                            response_send_ms=round(
-                                (time.perf_counter() - send_started) * 1000.0,
-                                3,
-                            ),
+                            response_send_ms=response_send_ms,
                         )
                         emit_service_event(
                             "omni-event-worker",
-                            "inference.completed",
+                            "timeline.window.sent",
                             logger_name=__name__,
                             root_session_id=(
                                 start.root_session_id or start.session_id
@@ -216,10 +226,10 @@ def create_timeline_detection_app(
                             operation="timeline_window",
                             operation_id=context.turn_id if context else None,
                             window_id=window.evidence_end_ms,
+                            observer_epoch=window.observer_epoch,
+                            stream_epoch=window.stream_epoch,
                             status=200,
-                            duration_ms=round(
-                                (time.perf_counter() - started) * 1000, 3
-                            ),
+                            duration_ms=response_send_ms,
                             event_count=len(window.events),
                             model_id=start.model_id,
                         )
@@ -230,9 +240,15 @@ def create_timeline_detection_app(
                 raise
 
         try:
-            first = await websocket.receive_json()
-            start = _start_from_json(_object(first, "session.start"))
-            connection_request_id = adopt_request_id(first.get("request_id"))[0]
+            first = _object(await websocket.receive_json(), "session.start")
+            if "request_id" in first:
+                connection_request_id = adopt_request_id(first["request_id"])[0]
+            legacy_session_id = _log_id(first, "session_id")
+            root_session_id = _log_id(first, "root_session_id") or legacy_session_id
+            agent_session_id = _log_id(first, "agent_session_id") or legacy_session_id
+            start = _start_from_json(first)
+            root_session_id = start.root_session_id or start.session_id
+            agent_session_id = start.agent_session_id or start.session_id
             emit_service_event(
                 "omni-event-worker",
                 "ws.connected",
@@ -278,23 +294,31 @@ def create_timeline_detection_app(
                 }
             )
             while True:
+                phase = "message"
                 message = _object(await websocket.receive_json(), "timeline message")
                 message_type = message.get("type")
                 if message_type == "media":
+                    phase = "media"
                     declared_bytes = _integer(message, "payload_bytes")
                     if declared_bytes <= 0 or declared_bytes > max_chunk_bytes:
-                        raise ValueError("payload_bytes is outside the service limit")
+                        raise _TimelineRequestError(
+                            "media_size_limit", "payload_bytes is outside the service limit"
+                        )
                     payload = await websocket.receive_bytes()
                     if len(payload) != declared_bytes:
-                        raise ValueError("binary payload length does not match header")
+                        raise _TimelineRequestError(
+                            "media_length_mismatch", "binary payload length does not match header"
+                        )
                     if pending_bytes + declared_bytes > max_pending_bytes:
-                        raise ValueError("timeline pending media exceeds byte limit")
+                        raise _TimelineRequestError(
+                            "media_pending_byte_limit", "timeline pending media exceeds byte limit"
+                        )
                     chunk = _chunk_from_json(message, payload)
                     try:
                         work_queue.put_nowait(_MediaWork(chunk))
                     except asyncio.QueueFull as exc:
-                        raise ValueError(
-                            "timeline pending media queue is full"
+                        raise _TimelineRequestError(
+                            "media_queue_full", "timeline pending media queue is full"
                         ) from exc
                     pending_bytes += declared_bytes
                     diagnostics.received(chunk)
@@ -306,6 +330,7 @@ def create_timeline_detection_app(
                         }
                     )
                 elif message_type == "discontinuity":
+                    phase = "discontinuity"
                     event = _discontinuity_from_json(message)
                     applied = asyncio.get_running_loop().create_future()
                     await work_queue.put(_DiscontinuityWork(event, applied))
@@ -318,6 +343,7 @@ def create_timeline_detection_app(
                         }
                     )
                 elif message_type == "session.close":
+                    phase = "session_close"
                     # A media ACK means the server accepted ownership. Drain
                     # every accepted item before acknowledging a graceful close.
                     await work_queue.join()
@@ -345,7 +371,10 @@ def create_timeline_detection_app(
                     await websocket.receive()
                     return
                 else:
-                    raise ValueError(f"unsupported timeline message type: {message_type!r}")
+                    raise _TimelineRequestError(
+                        "unsupported_message",
+                        f"unsupported timeline message type: {message_type!r}",
+                    )
         except WebSocketDisconnect:
             close_reason = "peer_disconnected"
             return
@@ -354,18 +383,26 @@ def create_timeline_detection_app(
             raise
         except ValueError as exc:
             close_reason = "invalid_request"
+            if isinstance(exc, _TimelineRequestError):
+                reason_code = exc.reason_code
+            elif isinstance(exc, json.JSONDecodeError):
+                reason_code = "invalid_json"
+            else:
+                reason_code = f"invalid_{phase}"
             emit_service_event(
                 "omni-event-worker",
                 "ws.request.failed",
                 level=logging.WARNING,
                 logger_name=__name__,
                 request_id=connection_request_id,
-                root_session_id=(
-                    start.root_session_id or start.session_id
-                    if session is not None
-                    else None
+                root_session_id=root_session_id,
+                agent_session_id=agent_session_id,
+                phase=phase,
+                reason_code=reason_code,
+                close_code=4400,
+                error_type=(
+                    "ValueError" if isinstance(exc, _TimelineRequestError) else type(exc).__name__
                 ),
-                error_type=type(exc).__name__,
             )
             try:
                 await send_json(
@@ -382,11 +419,11 @@ def create_timeline_detection_app(
                 level=logging.ERROR,
                 logger_name=__name__,
                 request_id=connection_request_id,
-                root_session_id=(
-                    start.root_session_id or start.session_id
-                    if session is not None
-                    else None
-                ),
+                root_session_id=root_session_id,
+                agent_session_id=agent_session_id,
+                phase=phase,
+                reason_code="internal_error",
+                close_code=1011,
                 error_type=type(exc).__name__,
             )
             try:
@@ -425,23 +462,35 @@ def create_timeline_detection_app(
 
 def _start_from_json(raw: dict[str, Any]) -> TimelineSessionStart:
     if raw.get("type") != "session.start":
-        raise ValueError("first message must be session.start")
+        raise _TimelineRequestError(
+            "expected_session_start", "first message must be session.start"
+        )
     if "result_mode" in raw:
-        raise ValueError("timeline v3 does not accept result_mode")
+        raise _TimelineRequestError(
+            "legacy_result_mode", "timeline v3 does not accept result_mode"
+        )
     from sglang_omni.serve.agent_prompt_snapshot import decode_timeline_prompt_snapshot
     model_id = _string(raw, "model_id")
     session_id = _string(raw, "session_id")
     root_session_id = _optional_string(raw, "root_session_id")
     agent_session_id = _optional_string(raw, "agent_session_id")
     if raw.get("prompt_snapshot") is None:
-        raise ValueError("timeline session requires Agent prompt_snapshot")
-    prompt_snapshot = decode_timeline_prompt_snapshot(raw["prompt_snapshot"])
+        raise _TimelineRequestError(
+            "prompt_snapshot_missing", "timeline session requires Agent prompt_snapshot"
+        )
     from .event1115 import event1115_names_from_agent_snapshot
-    event1115_names_from_agent_snapshot(
-        prompt_snapshot.system_prompt,
-        prompt_snapshot.event_registry_json,
-        prompt_snapshot.event_codebook_csv,
-    )
+    try:
+        prompt_snapshot = decode_timeline_prompt_snapshot(raw["prompt_snapshot"])
+        event1115_names_from_agent_snapshot(
+            prompt_snapshot.system_prompt,
+            prompt_snapshot.event_registry_json,
+            prompt_snapshot.event_codebook_csv,
+        )
+    except ValueError as exc:
+        raise _TimelineRequestError("prompt_snapshot_invalid", str(exc)) from exc
+    contract_version = _integer(raw, "contract_version")
+    if contract_version != CONTRACT_VERSION:
+        raise _TimelineRequestError("contract_version", "unsupported timeline contract version")
     return TimelineSessionStart(
         session_id=session_id,
         identity_epoch=_integer(raw, "identity_epoch"),
@@ -451,7 +500,7 @@ def _start_from_json(raw: dict[str, Any]) -> TimelineSessionStart:
         model_id=model_id,
         observer_epoch=_integer(raw, "observer_epoch"),
         next_sequence=_integer(raw, "next_sequence"),
-        contract_version=_integer(raw, "contract_version"),
+        contract_version=contract_version,
         prompt_snapshot=prompt_snapshot,
         root_session_id=root_session_id or correlation_id_or_digest(
             session_id, prefix="legacy_root"
@@ -460,6 +509,11 @@ def _start_from_json(raw: dict[str, Any]) -> TimelineSessionStart:
             session_id, prefix="legacy_agent"
         ),
     )
+
+
+def _log_id(raw: dict[str, Any], key: str) -> str | None:
+    value = raw.get(key)
+    return value if isinstance(value, str) and valid_correlation_id(value) else None
 
 
 def _chunk_from_json(raw: dict[str, Any], payload: bytes) -> TimelineMediaChunk:

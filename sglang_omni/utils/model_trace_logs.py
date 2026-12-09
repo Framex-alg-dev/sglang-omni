@@ -1,4 +1,4 @@
-"""CLS model-call traces with text preserved and binary payloads omitted."""
+"""Local model-call traces and sampled, redacted CLS diagnostics."""
 
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ _SERVICE_BY_LOG_TYPE = {
     "diagnostic": "omni-event-worker",
     "reply": "omni-reply-worker",
 }
+_CLS_TRACE_SAMPLE_PERCENT = 1
 _SECRET_TEXT_RE = re.compile(
     r"(?i)(authorization\s*[:=]\s*(?:bearer\s+)?)[^\s,;]+|"
     r"(bearer\s+)[A-Za-z0-9._~+/=-]+|"
@@ -127,6 +128,15 @@ def cls_safe(value: Any, *, _path: tuple[str, ...] = ()) -> Any:
     return repr(value)
 
 
+def sample_cls_model_trace(root_session_id: str | None, request_id: str) -> bool:
+    """Select an entire session consistently across workers and retries."""
+    key = root_session_id if isinstance(root_session_id, str) and root_session_id else request_id
+    if not isinstance(key, str) or not key:
+        return False
+    digest = hashlib.blake2s(key.encode("utf-8", errors="replace"), digest_size=4).digest()
+    return int.from_bytes(digest, "big") % 100 < _CLS_TRACE_SAMPLE_PERCENT
+
+
 def emit_model_trace(
     log_type: str,
     event: str,
@@ -137,7 +147,7 @@ def emit_model_trace(
     invocation_id: str | None = None,
     **fields: Any,
 ) -> bool:
-    """Emit one non-blocking, correlated CLS stage record."""
+    """Keep local detail and mirror sampled sessions or failed model calls to CLS."""
 
     safe_fields = cls_safe(fields)
     invocation = invocation_id or request_id
@@ -157,6 +167,10 @@ def emit_model_trace(
             "model trace realtime log dropped event=%s", event, exc_info=True
         )
 
+    if fields.get("status") != "error" and not sample_cls_model_trace(
+        fields.get("root_session_id"), request_id,
+    ):
+        return structured_ok
     service_ok = False
     try:
         service_ok = _emit_cls_service_log(
@@ -216,4 +230,4 @@ def _emit_cls_service_log(
     return True
 
 
-__all__ = ["cls_safe", "emit_model_trace"]
+__all__ = ["cls_safe", "emit_model_trace", "sample_cls_model_trace"]

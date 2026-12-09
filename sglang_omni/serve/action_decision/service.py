@@ -12,6 +12,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from enum import Enum
+from threading import Lock
 from typing import Any, Protocol
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
@@ -31,7 +32,7 @@ from sglang_omni.serve.streaming_request import (
     serve_streamed_requests,
 )
 from sglang_omni.utils.structured_logs import emit_structured_log
-from sglang_omni.utils.model_trace_logs import emit_model_trace
+from sglang_omni.utils.model_trace_logs import emit_model_trace, sample_cls_model_trace
 from sglang_omni.utils.framex_service_logs import (
     adopt_request_id,
     bind_service_log_context,
@@ -55,6 +56,10 @@ _STARTUP_WARMUP_PROMPT = (
     "This is an internal startup warmup request. Return one legal code from "
     "the supplied catalog. The result is discarded and is not an Agent decision."
 )
+_BINDING_WARNING_INTERVAL_SECONDS = 60.0
+_BINDING_WARNING_MAX_KEYS = 128
+_binding_warnings: OrderedDict[tuple[str, ...], tuple[float, int]] = OrderedDict()
+_binding_warnings_lock = Lock()
 
 
 class CompletionClient(Protocol):
@@ -183,16 +188,17 @@ async def _decide_with_service_log(
         agent_session_id=agent_session_id,
         turn_id=turn_id,
     ):
-        emit_service_event(
-            "omni-action-worker",
-            "inference.started",
-            logger_name=__name__,
-            operation=operation,
-            operation_id=operation_id,
-            decision_point_id=decision_point_id,
-            agent_session_id=agent_session_id,
-            **_action_trace_fields(request),
-        )
+        if sample_cls_model_trace(root_session_id, trace_request_id):
+            emit_service_event(
+                "omni-action-worker",
+                "inference.started",
+                logger_name=__name__,
+                operation=operation,
+                operation_id=operation_id,
+                decision_point_id=decision_point_id,
+                agent_session_id=agent_session_id,
+                **_action_trace_fields(request),
+            )
         try:
             decision = await engine.decide(request)
         except asyncio.CancelledError:
@@ -1250,6 +1256,23 @@ def _emit_prompt_binding_drift(
         and snapshot.binding.model_version == config.model_version
     ):
         return
+    key = (
+        snapshot.release_id,
+        snapshot.bundle_sha256,
+        snapshot.binding.model_id,
+        snapshot.binding.model_version,
+        config.model_id,
+        config.model_version,
+    )
+    with _binding_warnings_lock:
+        now = time.monotonic()
+        last_report, suppressed = _binding_warnings.pop(key, (float("-inf"), 0))
+        if now - last_report < _BINDING_WARNING_INTERVAL_SECONDS:
+            _binding_warnings[key] = (last_report, suppressed + 1)
+            return
+        _binding_warnings[key] = (now, 0)
+        if len(_binding_warnings) > _BINDING_WARNING_MAX_KEYS:
+            _binding_warnings.popitem(last=False)
     emit_service_event(
         "omni-action-worker",
         "prompt.binding.drift",
@@ -1264,6 +1287,7 @@ def _emit_prompt_binding_drift(
         bound_model_version=snapshot.binding.model_version,
         serving_model_id=config.model_id,
         serving_model_version=config.model_version,
+        suppressed_since_last_report=suppressed,
         **_action_trace_fields(request),
     )
 

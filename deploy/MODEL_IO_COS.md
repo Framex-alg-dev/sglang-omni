@@ -31,8 +31,13 @@ Payload objects are uploaded first with AES256 server-side encryption and
 and `.cos-retry.json` files provide idempotency, retention and exponential retry.
 
 COS outages, queue exhaustion and local byte-cap exhaustion fail open for the
-model call. CLS receives metadata-only `artifact.archive.*` and
-`artifact.upload.*` records plus the six correlated model-call stages. Text
-prompts, text outputs and the final Agent payload are retained after credential
-and phone-number redaction. Audio, video, images and other binary payloads are
-replaced by bounded metadata in CLS; their complete values remain in COS.
+model call. The writer reconciles the shared spool every five seconds, tracks
+its own committed bytes between scans, and refreshes the measurement before
+admitting a write near the byte cap. A capped writer rechecks within the same
+five-second interval while it has pending records.
+
+CLS retains metadata-only `artifact.archive.*` and `artifact.upload.*` receipts
+and a correlated inference result. The local trace keeps the six model-call
+stages. CLS samples complete session traces and keeps failed model outcomes.
+Detailed text is redacted, and binary payloads appear as bounded metadata in
+logs. COS holds the complete archived model I/O.

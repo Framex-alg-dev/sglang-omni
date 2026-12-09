@@ -100,6 +100,9 @@ def test_raw_window_transport_logs_dequeued_identity_without_wire_metadata(tmp_p
         shutdown_service_logging('omni-event-worker')
     records=[json.loads(line) for line in (tmp_path/'omni-event-worker/app.log').read_text().splitlines()]
     done=next(r for r in records if r.get('operation')=='timeline_window')
+    assert done['event']=='timeline.window.sent'
+    assert done['window_id']==200
+    assert not any(r['event']=='inference.completed' for r in records)
     assert done['request_id']=='req_0123456789abcdef'
     assert done['root_session_id']=='call-root'
     assert done['agent_session_id']=='sess-browser-1'

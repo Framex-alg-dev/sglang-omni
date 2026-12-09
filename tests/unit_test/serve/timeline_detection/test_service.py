@@ -4,9 +4,11 @@ import asyncio
 import hashlib
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 
 from framex_event_policy.windows import DetectionWindow, WindowEvent
+from sglang_omni.serve.timeline_detection import service
 from sglang_omni.serve.timeline_detection.service import (
     create_timeline_detection_app,
 )
@@ -55,6 +57,41 @@ def _session_start(*, contract_version: int = 3) -> dict:
         "model_id": "timeline-model",
         "prompt_snapshot": _agent_timeline_snapshot(),
     }
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason_code"),
+    [
+        ({"contract_version": 2}, "contract_version"),
+        ({"prompt_snapshot": None}, "prompt_snapshot_missing"),
+        ({"prompt_snapshot": {}}, "prompt_snapshot_invalid"),
+    ],
+)
+def test_start_rejection_logs_available_correlation(monkeypatch, overrides, reason_code):
+    events = []
+    monkeypatch.setattr(service, "emit_service_event", lambda *args, **fields: events.append((args, fields)))
+    app = create_timeline_detection_app(lambda _: _Model(), token="secret")
+    with TestClient(app).websocket_connect(
+        "/v1/timeline", headers={"Authorization": "Bearer secret"},
+    ) as socket:
+        socket.send_json({
+            **_session_start(),
+            "request_id": "incoming-request",
+            "root_session_id": "root-session",
+            "agent_session_id": "agent-session",
+            **overrides,
+        })
+        assert socket.receive_json()["code"] == "invalid_request"
+        assert socket.receive()["code"] == 4400
+
+    failure, = [fields for (_, name), fields in events if name == "ws.request.failed"]
+    assert failure["phase"] == "session_start"
+    assert failure["reason_code"] == reason_code
+    assert failure["close_code"] == 4400
+    assert failure["request_id"] == "incoming-request"
+    assert failure["root_session_id"] == "root-session"
+    assert failure["agent_session_id"] == "agent-session"
+    assert "turn_id" not in failure
 
 
 class _Model:

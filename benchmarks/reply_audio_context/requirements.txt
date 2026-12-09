@@ -1,2 +1,0 @@
-websockets>=14,<18
-audioop-lts; python_version >= "3.13"
