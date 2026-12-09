@@ -15,6 +15,7 @@ runtime_overrides:
       max_running_requests: 4
   audio_encoder:
     max_batch_wait_ms: 0
+    reuse_audio_prefix: false
   image_encoder:
     max_batch_wait_ms: 0
 

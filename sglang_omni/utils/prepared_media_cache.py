@@ -53,6 +53,16 @@ class PreparedMediaCache:
             row = self._remove(key)
             return row[0] if row else None
 
+    def get(self, key):
+        """Read reusable prepared media while retaining it until expiry."""
+        with self._lock:
+            self._expire()
+            row = self._entries.get(key)
+            if row is None:
+                return None
+            self._entries.move_to_end(key)
+            return row[0]
+
     def put(self, key, value):
         size = media_size(value)
         with self._lock:

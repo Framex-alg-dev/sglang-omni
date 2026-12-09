@@ -11,6 +11,27 @@ import pytest
 from sglang_omni.preprocessing import cache_key
 
 
+def test_audio_item_and_prefix_keys_preserve_existing_group_identity() -> None:
+    audio = [b"first waveform", b"second waveform", b"third waveform"]
+    prefixes, items = cache_key.compute_media_prefix_and_item_cache_keys(
+        audio, prefix="audio"
+    )
+    assert prefixes == [
+        cache_key.compute_media_cache_key(audio[:end], prefix="audio")
+        for end in range(1, len(audio) + 1)
+    ]
+    assert items == [
+        cache_key.compute_media_cache_key([waveform], prefix="audio")
+        for waveform in audio
+    ]
+    assert (
+        cache_key.compute_media_prefix_and_item_cache_keys(
+            [audio[0], None], prefix="audio"
+        )
+        is None
+    )
+
+
 def test_cache_key_imports_without_torch_and_hashes_non_tensor(
     monkeypatch,
 ) -> None:
