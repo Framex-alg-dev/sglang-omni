@@ -37,6 +37,21 @@ _SERVICE_BY_LOG_TYPE = {
     "reply": "omni-reply-worker",
 }
 _CLS_TRACE_SAMPLE_PERCENT = 1
+_REPLY_CLS_FIELDS = frozenset({
+    "root_session_id", "agent_session_id", "turn_id", "transport",
+    "model_id", "model_version", "status", "input_prepare_ms",
+    "model_inference_ms", "model_stream_and_send_ms", "total_ms",
+})
+_AUDIO_PART_TYPES = frozenset({"audio", "audio_url", "input_audio"})
+# The Agent escapes literals inside control blocks. Walk top-level blocks
+# in order, retaining only controls that describe how to reply or read audio.
+_AUDIO_PROMPT_TAGS = frozenset({
+    "output_requirements", "assistant_spoken_audio", "user_interrupt", "dialogue_policy",
+})
+_AUDIO_PREFIX_BLOCK = re.compile(
+    r"\s*(?:<(?P<tag>[a-z][a-z0-9_]*)>.*?</(?P=tag)>|(?P<label>本轮用户音频[：:]))",
+    re.DOTALL,
+)
 _SECRET_TEXT_RE = re.compile(
     r"(?i)(authorization\s*[:=]\s*(?:bearer\s+)?)[^\s,;]+|"
     r"(bearer\s+)[A-Za-z0-9._~+/=-]+|"
@@ -128,6 +143,71 @@ def cls_safe(value: Any, *, _path: tuple[str, ...] = ()) -> Any:
     return repr(value)
 
 
+def _audio_prompt_prefix(text: str) -> str:
+    parts = []
+    offset = 0
+    while match := _AUDIO_PREFIX_BLOCK.match(text, offset):
+        offset = match.end()
+        if match["tag"] in _AUDIO_PROMPT_TAGS or match["label"]:
+            parts.append(match[0])
+    return "".join(parts)
+
+
+def _reply_cls_fields(fields: Mapping[str, Any]) -> dict[str, Any]:
+    """Project Reply traces onto the CLS metadata and prompt contract."""
+    result = {key: value for key, value in fields.items() if key in _REPLY_CLS_FIELDS}
+    model_output = fields.get("model_output")
+    if isinstance(model_output, Mapping) and isinstance(model_output.get("error_type"), str):
+        result["error_type"] = model_output["error_type"]
+
+    model_input = fields.get("model_input")
+    if not isinstance(model_input, Mapping):
+        return result
+    request = model_input.get("request")
+    if not isinstance(request, Mapping):
+        return result
+
+    metadata = request.get("metadata") or {}
+    audio_metadata = metadata.get("audios") or ()
+    system_prompts = []
+    audio_slots = []
+    for message_index, message in enumerate(request.get("messages") or ()):
+        role = message["role"]
+        content = message["content"]
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        if not isinstance(content, list):
+            continue
+        prefixes = []
+        for content_index, part in enumerate(content):
+            if not isinstance(part, Mapping):
+                continue
+            position = {"message_index": message_index, "content_index": content_index}
+            part_type = part.get("type")
+            if part_type == "text" and isinstance(text := part.get("text"), str):
+                if role == "system":
+                    system_prompts.append({**position, "text": text})
+                elif prefix := _audio_prompt_prefix(text):
+                    prefixes.append({"content_index": content_index, "text": prefix})
+            elif isinstance(part_type, str) and part_type in _AUDIO_PART_TYPES:
+                audio_index = len(audio_slots)
+                slot = {**position, "audio_index": audio_index, "role": role}
+                if audio_index < len(audio_metadata) and isinstance(
+                    info := audio_metadata[audio_index], Mapping
+                ):
+                    if isinstance(info.get("media_type"), str):
+                        slot["media_type"] = info["media_type"]
+                    if isinstance(info.get("base64_characters"), int):
+                        slot["base64_characters"] = info["base64_characters"]
+                if prefixes:
+                    slot["prefix_texts"] = prefixes
+                    prefixes = []
+                audio_slots.append(slot)
+    result["system_prompts"] = system_prompts
+    result["audio_slots"] = audio_slots
+    return result
+
+
 def sample_cls_model_trace(root_session_id: str | None, request_id: str) -> bool:
     """Select an entire session consistently across workers and retries."""
     key = root_session_id if isinstance(root_session_id, str) and root_session_id else request_id
@@ -167,7 +247,9 @@ def emit_model_trace(
             "model trace realtime log dropped event=%s", event, exc_info=True
         )
 
-    if fields.get("status") != "error" and not sample_cls_model_trace(
+    is_reply = log_type == "reply" and component == "chat_completion"
+    is_reply_prompt = is_reply and event == "model.input.prepared"
+    if not is_reply_prompt and fields.get("status") != "error" and not sample_cls_model_trace(
         fields.get("root_session_id"), request_id,
     ):
         return structured_ok
@@ -180,7 +262,7 @@ def emit_model_trace(
             request_id=request_id,
             invocation_id=invocation,
             sequence=sequence,
-            fields=safe_fields,
+            fields=_reply_cls_fields(safe_fields) if is_reply else safe_fields,
         )
     except Exception:
         logger.warning("model trace CLS log dropped event=%s", event, exc_info=True)

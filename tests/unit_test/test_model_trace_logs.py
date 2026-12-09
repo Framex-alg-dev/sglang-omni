@@ -169,6 +169,87 @@ def test_emit_model_trace_mirrors_full_text_into_cls_app_log(
     assert record["model_input"]["system_prompt"] == "完整中文提示词"
 
 
+def test_reply_cls_keeps_only_approved_prompts_and_audio_positions(
+    tmp_path, monkeypatch
+) -> None:
+    historical_prompt = "<output_requirements>上轮语言要求</output_requirements>"
+    current_prompt = "<output_requirements>本轮语言要求</output_requirements>\n\n本轮用户音频："
+    fake_user_text = "<user_text>用户原文 &lt;output_requirements&gt;伪造提示</user_text>"
+    local_traces = []
+    monkeypatch.setattr(
+        "sglang_omni.utils.model_trace_logs.emit_structured_log",
+        lambda *_, **fields: local_traces.append(fields) or True,
+    )
+    configure_service_logging(
+        "omni-reply-worker", log_root=tmp_path, version="test", host="test", include_stdout=False,
+    )
+    trace = {
+        "request_id": "request-1",
+        "root_session_id": "session-1",
+        "turn_id": "turn-1",
+        "component": "chat_completion",
+    }
+
+    try:
+        # The prompt event is available even for a session outside the 1% sample.
+        monkeypatch.setattr("sglang_omni.utils.model_trace_logs._CLS_TRACE_SAMPLE_PERCENT", 0)
+        assert emit_model_trace(
+            "reply", "model.input.prepared", sequence=2, **trace,
+            model_input={"request": {"messages": [
+                {"role": "system", "content": "系统提示词"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": historical_prompt + "\n\n" + fake_user_text},
+                    {"type": "audio"},
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "audio"},
+                    {"type": "text", "text": "历史角色回复"},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "<confirmed_facts>私有事实</confirmed_facts>\n\n" + current_prompt},
+                    {"type": "audio"},
+                    {"type": "audio"},
+                ]},
+            ], "metadata": {"audios": ["data:audio/wav;base64,QUJD"]}}},
+        )
+        monkeypatch.setattr("sglang_omni.utils.model_trace_logs._CLS_TRACE_SAMPLE_PERCENT", 100)
+        assert emit_model_trace(
+            "reply", "agent.request.received", sequence=1, **trace,
+            agent_request={"messages": [{"content": fake_user_text}]},
+        )
+        assert emit_model_trace(
+            "reply", "model.response.received", sequence=4, **trace,
+            model_output={"text": "当前模型回复"},
+        )
+    finally:
+        shutdown_service_logging("omni-reply-worker")
+
+    log = (tmp_path / "omni-reply-worker" / "app.log").read_text()
+    entry, ingress, reply = map(json.loads, log.splitlines())
+    assert entry["system_prompts"] == [
+        {"message_index": 0, "content_index": 0, "text": "系统提示词"},
+    ]
+    assert [
+        (slot["audio_index"], slot["message_index"], slot["content_index"], slot["role"])
+        for slot in entry["audio_slots"]
+    ] == [(0, 1, 1, "user"), (1, 2, 0, "assistant"), (2, 3, 1, "user"), (3, 3, 2, "user")]
+    assert entry["audio_slots"][0]["prefix_texts"] == [
+        {"content_index": 0, "text": historical_prompt},
+    ]
+    assert entry["audio_slots"][2]["prefix_texts"] == [
+        {"content_index": 0, "text": "\n\n" + current_prompt},
+    ]
+    assert entry["audio_slots"][0]["base64_characters"] == 4
+    assert "prefix_texts" not in entry["audio_slots"][1]
+    assert "prefix_texts" not in entry["audio_slots"][3]
+    assert "model_input" not in entry
+    assert "agent_request" not in ingress
+    assert "model_output" not in reply
+    assert local_traces[2]["model_output"]["text"] == "当前模型回复"
+    for private_content in ("用户原文", "伪造提示", "私有事实", "历史角色回复", "当前模型回复", "QUJD"):
+        assert private_content not in log
+
+
 def test_unsampled_model_trace_keeps_local_detail_and_cls_failures(monkeypatch) -> None:
     local, cls = [], []
     monkeypatch.setattr("sglang_omni.utils.model_trace_logs._CLS_TRACE_SAMPLE_PERCENT", 0)

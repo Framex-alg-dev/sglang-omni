@@ -942,6 +942,7 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                     "prompt_snapshot_sha256"
                 ),
             }
+            archived_events: list[dict[str, Any]] = []
             try:
                 archived_output, first_text_sent_ms = await run_until_websocket_disconnect(
                     websocket,
@@ -957,14 +958,19 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                         model=model,
                         audio_format=audio_format,
                         model_started=model_started,
+                        archived_events=archived_events,
                     ),
                     abort=lambda: client.abort(request_id),
                 )
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, WebSocketDisconnect) as exc:
+                error_type = type(exc).__name__
+                cancelled_output: dict[str, Any] = {"error_type": error_type}
+                if req.stream:
+                    cancelled_output.update(stream=True, events=archived_events)
                 get_model_io_recorder("reply").record(
                     stage="reply",
                     input_value=gen_req,
-                    output_value={"error_type": "CancelledError"},
+                    output_value=cancelled_output,
                     context=archive_context,
                     status="cancelled",
                     started_at=archive_started,
@@ -980,33 +986,7 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                     agent_session_id=agent_session_id,
                     turn_id=turn_id,
                     status="cancelled",
-                    model_output={"error_type": "CancelledError"},
-                    model_inference_ms=round(
-                        (time.perf_counter() - model_started) * 1000.0, 3
-                    ),
-                )
-                raise
-            except WebSocketDisconnect:
-                get_model_io_recorder("reply").record(
-                    stage="reply",
-                    input_value=gen_req,
-                    output_value={"error_type": "WebSocketDisconnect"},
-                    context=archive_context,
-                    status="cancelled",
-                    started_at=archive_started,
-                )
-                emit_model_trace(
-                    "reply",
-                    "model.response.received",
-                    component="chat_completion",
-                    request_id=trace_request_id,
-                    invocation_id=request_id,
-                    sequence=4,
-                    root_session_id=root_session_id,
-                    agent_session_id=agent_session_id,
-                    turn_id=turn_id,
-                    status="cancelled",
-                    model_output={"error_type": "WebSocketDisconnect"},
+                    model_output={"error_type": error_type},
                     model_inference_ms=round(
                         (time.perf_counter() - model_started) * 1000.0, 3
                     ),
@@ -1244,9 +1224,9 @@ async def _send_chat_websocket_response(
     model: str,
     audio_format: str,
     model_started: float,
+    archived_events: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], float | None]:
     if req.stream:
-        archived_events: list[dict[str, Any]] = []
         first_text_sent_ms = None
         async for event in _chat_stream(
             client,
@@ -1262,7 +1242,6 @@ async def _send_chat_websocket_response(
             if encoded == STREAM_DONE_SENTINEL:
                 continue
             response_value = json.loads(encoded)
-            archived_events.append(response_value)
             await websocket.send_json(
                 {
                     "type": "response.delta",
@@ -1270,6 +1249,7 @@ async def _send_chat_websocket_response(
                     "response": response_value,
                 }
             )
+            archived_events.append(response_value)
             if first_text_sent_ms is None and any(
                 choice.get("delta", {}).get("content")
                 for choice in response_value.get("choices", ())

@@ -175,6 +175,43 @@ def test_local_byte_cap_reports_drops_when_closing(tmp_path, monkeypatch) -> Non
     assert all(item["request_id"] is None and item["root_session_id"] == "valid-session" for item in drops)
 
 
+def test_failed_bundle_is_removed_before_the_next_archive(tmp_path, monkeypatch):
+    events = []
+    monkeypatch.setattr(
+        recorder_module, "emit_service_event",
+        lambda _, event, **fields: events.append((event, fields)),
+    )
+    write_json = recorder_module._atomic_json
+
+    def fail_first_request_write(path, value):
+        if path.name == "request.json" and "invocation=failed" in path.parts:
+            assert list(path.parent.parent.glob("media/*.wav"))
+            raise OSError("transient spool write failure")
+        return write_json(path, value)
+
+    monkeypatch.setattr(recorder_module, "_atomic_json", fail_first_request_write)
+    recorder = ModelIORecorder(tmp_path, max_bytes=4096)
+    audio = base64.b64encode(bytes(8192)).decode()
+    try:
+        assert recorder.record(
+            stage="reply", input_value={"audios": [f"data:audio/wav;base64,{audio}"]},
+            output_value={}, context={"request_id": "failed-request"}, invocation_id="failed",
+        )
+        assert recorder.record(
+            stage="reply", input_value={}, output_value={},
+            context={"request_id": "next-request"}, invocation_id="next",
+        )
+    finally:
+        assert recorder.close()
+
+    assert not list(tmp_path.rglob("invocation=failed"))
+    ready, = tmp_path.rglob("ready.json")
+    assert ready.parent.name == "invocation=next"
+    assert [event for event, _ in events] == [
+        "artifact.archive.failed", "artifact.archive.persisted",
+    ]
+
+
 def test_spool_usage_reuses_scan_below_cap_and_rechecks_near_cap(tmp_path, monkeypatch):
     limit = 16 * 1024**3
     scans = iter((limit // 2, limit, limit // 2))

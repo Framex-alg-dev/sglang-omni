@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import logging
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -23,6 +24,7 @@ from sglang_omni.proto import (
     StreamMessage,
 )
 from sglang_omni.serve import create_app
+from sglang_omni.serve.model_io.recorder import ModelIORecorder
 from sglang_omni.serve.openai_api import (
     _await_speech_response,
     _build_chat_generate_request,
@@ -1057,6 +1059,86 @@ def test_chat_websocket_streams_output_deltas() -> None:
     assert events[0]["response"]["choices"][0]["delta"]["content"] == "你"
     assert events[1]["response"]["choices"][0]["delta"]["content"] == "好"
     assert events[2]["response"]["choices"][0]["finish_reason"] == "stop"
+
+
+@pytest.mark.parametrize("cancel_task", [False, True])
+def test_reply_websocket_archives_only_sent_deltas_on_cancellation(
+    tmp_path: Path, monkeypatch, cancel_task: bool
+) -> None:
+    request_id = "request-partial-reply"
+    aborted = []
+
+    class PartialChatClient(SuccessfulChatClient):
+        async def abort(self, request_id: str) -> None:
+            aborted.append(request_id)
+
+    recorder = ModelIORecorder(tmp_path)
+    monkeypatch.setattr("sglang_omni.serve.openai_api.get_model_io_recorder", lambda _: recorder)
+
+    async def run() -> None:
+        app = create_app(PartialChatClient(), model_name="qwen3-omni")
+        second_send_started = asyncio.Event()
+        incoming = asyncio.Queue()
+        incoming.put_nowait({"type": "websocket.connect"})
+        for event in (
+            {
+                "type": "request.start",
+                "contract_version": 2,
+                "request_id": request_id,
+                "payload": {
+                    "messages": [{"role": "user", "content": "say hello"}],
+                    "stream": True,
+                },
+            },
+            {"type": "request.commit", "request_id": request_id},
+        ):
+            incoming.put_nowait({"type": "websocket.receive", "text": json.dumps(event)})
+
+        async def send(message: dict[str, Any]) -> None:
+            if message["type"] != "websocket.send":
+                return
+            event = json.loads(message["text"])
+            if event["type"] == "response.delta":
+                choice = event["response"]["choices"][0]
+                if choice["delta"].get("content") == "好":
+                    second_send_started.set()
+                    await asyncio.Future()
+
+        scope = {
+            "type": "websocket",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "scheme": "ws",
+            "path": "/v1/chat/completions/realtime",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [],
+            "subprotocols": [],
+            "client": ("testclient", 50000),
+            "server": ("testserver", 80),
+        }
+        task = asyncio.create_task(app(scope, incoming.get, send))
+        await asyncio.wait_for(second_send_started.wait(), 2)
+        if cancel_task:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+        else:
+            incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+            await asyncio.wait_for(task, 2)
+
+    try:
+        asyncio.run(run())
+    finally:
+        assert recorder.close()
+    assert aborted == [request_id]
+    manifest_path, = tmp_path.rglob("manifest.json")
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["status"] == "cancelled"
+    assert manifest["provider_request_id"] == request_id
+    result = json.loads((manifest_path.parent / "output/result.json").read_text())
+    assert result["error_type"] == ("CancelledError" if cancel_task else "WebSocketDisconnect")
+    assert result["stream"] is True
+    assert [event["choices"][0]["delta"]["content"] for event in result["events"]] == ["你"]
 
 
 def test_chat_asgi_send_failure_aborts_backend_and_cleans_state() -> None:

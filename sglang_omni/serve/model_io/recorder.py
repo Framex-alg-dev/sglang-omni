@@ -17,6 +17,7 @@ import logging
 import os
 import queue
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -398,6 +399,19 @@ class ModelIORecorder:
             / f"invocation={_component(item.invocation_id, uuid.uuid4().hex)}"
         )
         call_dir.mkdir(parents=True, exist_ok=False)
+        try:
+            self._write_bundle(item, call_dir)
+        except Exception:
+            # A published ready marker transfers ownership to the uploader.
+            if not (call_dir / "ready.json").exists():
+                try:
+                    shutil.rmtree(call_dir)
+                except OSError:
+                    logger.exception("could not remove incomplete model I/O archive")
+            raise
+
+    def _write_bundle(self, item: _Record, call_dir: Path) -> None:
+        context = item.context
         files: list[dict[str, Any]] = []
         input_value = _extract_media(
             _jsonable(item.input_value), directory=call_dir, stem="input", files=files

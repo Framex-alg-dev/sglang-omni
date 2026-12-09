@@ -38,6 +38,7 @@ five-second interval while it has pending records.
 
 CLS retains metadata-only `artifact.archive.*` and `artifact.upload.*` receipts
 and a correlated inference result. The local trace keeps the six model-call
-stages. CLS samples complete session traces and keeps failed model outcomes.
-Detailed text is redacted, and binary payloads appear as bounded metadata in
-logs. COS holds the complete archived model I/O.
+stages. Reply's CLS prompt exception records the redacted system prompts and
+recognized controls before audio slots on every realtime model request.
+COS holds the complete model I/O, including deltas sent before a Reply stream
+was cancelled.
