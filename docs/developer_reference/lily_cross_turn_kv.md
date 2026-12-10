@@ -6,6 +6,48 @@ Beta 的 Lily R35 回合在下一次推理复用上一轮的 5590 个 KV token �
 
 这一保护方案在 R35 的同 GPU 对照中使首个结果的延迟增加约 **172 ms**。新一轮需要重新 prefill 全部 5859 个输入 token。
 
+## 运行回放
+
+需要隔离的 GPU、与原部署一致的 `qwen3-omni-reply-audio-fp8` 权重和运行依赖，以及单独提供的冻结输入 `R35.json.gz`。这个输入包含重建的会话上下文和音频，请从有权限的渠道获取。脚本会在发送前校验解压后 payload 的 SHA-256。
+
+在本分支的一个临时 checkout 中应用 [首 token 日志探针](../../benchmarks/lily_cross_turn_kv/token_probe.patch)。准备好运行环境后，使用本仓库的 [Reply 配置](../../deploy/reply-omni-fp8-audio-context/audio-reply.yaml) 启动本地 worker。将下方模型路径和 GPU 编号替换为隔离环境的实际值。
+
+```bash
+git apply benchmarks/lily_cross_turn_kv/token_probe.patch
+
+export LILY_MODEL_DIR=/path/to/qwen3-omni-reply-audio-fp8
+export LILY_RUN_DIR="$(mktemp -d)"
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+CUDA_VISIBLE_DEVICES=0 \
+SGLANG_OMNI_SERVICE_ROLE=reply \
+SGLANG_OMNI_QWEN3_CHAT_TEMPLATE_MODEL="$LILY_MODEL_DIR" \
+SGLANG_OMNI_CPU_AUDIO_CACHE=1 \
+SGLANG_OMNI_SCOPED_RADIX_CACHE=1 \
+SGLANG_OMNI_REALTIME_LOG_DIR="$LILY_RUN_DIR/structured" \
+SGLANG_OMNI_LOG_FULL_CHAT_INPUTS=0 \
+SGLANG_OMNI_LOG_GPU_BATCH_MEMBERS=1 \
+python -m sglang_omni.cli serve \
+  --config deploy/reply-omni-fp8-audio-context/audio-reply.yaml \
+  --model-path "$LILY_MODEL_DIR" --model-name qwen3-omni-reply-audio-fp8 \
+  --host 127.0.0.1 --port 19365 --log-level info \
+  > "$LILY_RUN_DIR/worker.log" 2>&1 &
+LILY_WORKER_PID=$!
+```
+
+确认 `curl -fsS http://127.0.0.1:19365/health` 返回成功后，在同一个 shell 中运行 [回放脚本](../../benchmarks/lily_cross_turn_kv/replay.py)。
+
+```bash
+python benchmarks/lily_cross_turn_kv/replay.py \
+  --fixture /path/to/R35.json.gz \
+  --worker-log "$LILY_RUN_DIR/worker.log" \
+  --log-dir "$LILY_RUN_DIR/structured" \
+  --port 19365 --mode baseline --runs 3
+```
+
+脚本逐条输出 JSON，包含首次结果用时、首 token ID 和实际 KV 命中数。基线的跨轮、冷启动和完整重放预期分别为 `(5590, 151645)`、`(0, 104198)` 和 `(5858, 104198)`，元组依次表示命中数和首 token ID。日志缺失或结果偏离预期时，脚本会以非零状态退出。
+
+验证保护方案时，停止上面启动的 worker（`kill "$LILY_WORKER_PID"`），应用 [完整输入缓存键改动](../../benchmarks/lily_cross_turn_kv/exact_prompt_cache.patch)，按同样命令用新的日志目录重启，再将回放命令改为 `--mode exact-prompt`。跨轮结果应变为 `(0, 104198)`，另两组的预期与基线相同。需要对比延迟时，两个版本依次使用同一张 GPU，并在预热后比较。
+
 ## 复现与代码定位
 
 - 测试模型为 `qwen3-omni-reply-audio-fp8`，部署版本为 `aa942b57e5e25aaa1927fe110daa951a1a4493bd`，固定 seed 为 `260703`。使用冻结的 Lily R35 回放输入，音频按日志中的上下文和时长重建。目标 payload 的 SHA-256 为 `eae33f93127a85c0fea7cc79ab1cb033adb02ca31c85a0fbeb27d7761f59574b`。

@@ -1,0 +1,35 @@
+--- a/sglang_omni/models/qwen3_omni/request_builders.py
++++ b/sglang_omni/models/qwen3_omni/request_builders.py
+@@ -869,6 +869,32 @@
+                 session=prompt_cache["scope_session"],
+                 request=prompt_cache["scope_request"],
+             ).encode()
++
++    audio_embeds = model_inputs.get("audio_embeds")
++    if (
++        isinstance(audio_embeds, torch.Tensor)
++        and audio_embeds.numel() > 0
++        and not isinstance(prompt_cache, dict)
++        and not isinstance(params.get("action_scoring"), dict)
++    ):
++        # Audio encoder output and Thinker prefill can change when history
++        # grows. Reuse KV only for the same materialized audio prompt.
++        digest = hashlib.sha256()
++        for tensor in (
++            input_ids,
++            audio_embeds,
++            model_inputs.get("image_embeds"),
++            model_inputs.get("video_embeds"),
++            getattr(req.multimodal_inputs, "mrope_positions", None),
++        ):
++            if not isinstance(tensor, torch.Tensor):
++                digest.update(b"none;")
++                continue
++            digest.update(f"{tensor.dtype}:{tuple(tensor.shape)};".encode())
++            raw = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
++            digest.update(memoryview(raw.numpy()))
++        owner = prompt.get("cache_owner") or rid
++        req.extra_key = f"qwen3-omni-audio-prompt:{digest.hexdigest()}:owner:{owner}"
+
+     req.omni_model_inputs = model_inputs if model_inputs else None
+     req._omni_consumed = None

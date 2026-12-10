@@ -1,0 +1,15 @@
+--- a/sglang_omni/models/qwen3_omni/components/streaming_detokenizer.py
++++ b/sglang_omni/models/qwen3_omni/components/streaming_detokenizer.py
+@@ -313,6 +313,12 @@
+
+         completion_ids = thinker_out.get("output_ids") or []
+         completion_tokens = len(completion_ids)
++        if completion_ids and payload.request_id.startswith("lily-r35-"):
++            logger.info(
++                "LILY_R35_FIRST_TOKEN %s %d",
++                payload.request_id,
++                int(completion_ids[0]),
++            )
+
+         result.setdefault(
+             "usage",
