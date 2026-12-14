@@ -26,7 +26,7 @@ A closing socket can have work in cancellation cleanup.
 For schema `framex.runtime.v1`, `observed_at` and `last_finished_at` are Unix
 milliseconds. Any active or pending work gives `busy`. Otherwise prefix warmup
 gives `loading`, and a complete zero count gives `idle`. The Event monitor is
-busy while an interrupted inference or prefix prefill awaits confirmation from
+busy while failed or interrupted inference or prefix prefill awaits confirmation from
 the model stages, including in-flight relay transfers for that request. If the
 first cancellation confirmation fails, Event returns `"monitor": null` and
 retries the same request in the background. Reporting resumes after the stages

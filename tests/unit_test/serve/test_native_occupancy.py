@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ import torch
 
 from sglang_omni.client.client import Client
 from sglang_omni.pipeline.coordinator import Coordinator
-from sglang_omni.proto import AdminResult, RequestState
+from sglang_omni.proto import AdminResult, CompleteMessage, RequestState, SubmitMessage
 from sglang_omni.proto.admin import ACTION_ABORT_SETTLEMENT
 from sglang_omni.scheduling.messages import OutgoingMessage
 from sglang_omni.scheduling.simple_scheduler import SimpleScheduler
@@ -823,6 +824,83 @@ async def test_event_disconnect_waits_for_stage_cleanup(monkeypatch, event_coord
 
             await settled(recovered())
             await monitor(health, 0, 0, "window_task")
+
+
+@pytest.mark.asyncio
+async def test_event_backend_error_waits_for_parallel_stage_cleanup(monkeypatch, event_coordinator):
+    coordinator, submitted, admin, aborts = event_coordinator
+    compute_started = asyncio.Event()
+    release_compute = threading.Event()
+    loop = asyncio.get_running_loop()
+    models = []
+
+    def encode(payload):
+        loop.call_soon_threadsafe(compute_started.set)
+        if not release_compute.wait(timeout=5):
+            raise TimeoutError("test did not release encoder")
+        return payload
+
+    encode_stage = make_stage(name="encode", scheduler=SimpleScheduler(encode))
+    original_broadcast = coordinator.control_plane.broadcast_abort
+    original_send_admin = coordinator.control_plane.send_admin
+
+    async def broadcast(message):
+        encode_stage._on_abort(message.request_id)
+        await original_broadcast(message)
+
+    async def send_admin(stage, endpoint, message):
+        if stage == "encode":
+            await encode_stage._handle_message(message)
+        await original_send_admin(stage, endpoint, message)
+
+    async def admin_result(message):
+        coordinator._handle_admin_result(message.result)
+
+    def factory(request):
+        client = Client(coordinator)
+        monkeypatch.setattr(client, "prefill_completion_prefix", None)
+        model = SglangClientTimelineDetectionModel(client, request, model_version="test")
+        models.append(model)
+        return model
+
+    monkeypatch.setattr(coordinator.control_plane, "broadcast_abort", broadcast)
+    monkeypatch.setattr(coordinator.control_plane, "send_admin", send_admin)
+    monkeypatch.setattr(
+        encode_stage.control_plane, "send_admin_result", admin_result, raising=False
+    )
+    app = create_timeline_detection_app(factory, token="test-health-token")
+    await encode_stage.start()
+    try:
+        async with app.router.lifespan_context(app), http(app) as health:
+            socket = await timeline_socket(app)
+            await feed_first_window(models[0])
+            request_id = await settled(submitted.get())
+            await encode_stage._on_submit(
+                SubmitMessage(request_id, make_stage_payload(request_id=request_id))
+            )
+            await settled(compute_started.wait())
+            await coordinator._handle_completion(
+                CompleteMessage(
+                    request_id, "decode", False, error="parallel pipeline stage failed"
+                )
+            )
+            receipts = await event_cancellation_receipts(admin, request_id)
+            coordinator._handle_admin_result(
+                next(receipt for receipt in receipts if receipt.stage == "decode")
+            )
+            assert coordinator.get_request_info(request_id) is None
+            assert aborts == [request_id]
+            await monitor(health, 1, 0, "window_task")
+            assert socket.outgoing.empty()
+
+            release_compute.set()
+            assert (await socket.receive())["code"] == "model_failure"
+            socket.disconnect()
+            await settled(socket.task)
+            await monitor(health, 0, 0, "window_task")
+    finally:
+        release_compute.set()
+        await encode_stage.stop()
 
 
 @pytest.mark.asyncio

@@ -660,7 +660,9 @@ class SglangClientTimelineDetectionModel:
                             request,
                             request_id=model_operation_id,
                         )
-                    except asyncio.CancelledError:
+                    except (Exception, asyncio.CancelledError):
+                        # A failed stage can report before parallel stages
+                        # finish handling the coordinator's best-effort abort.
                         await self._settle_backend_cancellation(model_operation_id)
                         raise
             except (Exception, asyncio.CancelledError) as exc:
