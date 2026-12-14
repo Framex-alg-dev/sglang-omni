@@ -275,3 +275,60 @@ def test_cancel_receipt_waits_for_in_progress_compute(concurrency: int) -> None:
         scheduler.stop()
         thread.join(timeout=2)
     assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("abort_during_host_compute", [True, False])
+def test_cancel_receipt_waits_for_device_batch(abort_during_host_compute: bool) -> None:
+    host_started = threading.Event()
+    release_host = threading.Event()
+    event_recorded = threading.Event()
+    release_device = threading.Event()
+
+    class Completion:
+        def query(self) -> bool:
+            return release_device.is_set()
+
+    def record_completion() -> Completion:
+        event_recorded.set()
+        return Completion()
+
+    def compute_batch(payloads):
+        assert payloads == ["frame-a", "frame-b"]
+        host_started.set()
+        assert release_host.wait(timeout=2)
+        return payloads
+
+    scheduler = SimpleScheduler(
+        lambda payload: payload,
+        batch_compute_fn=compute_batch,
+        max_batch_size=2,
+        record_device_completion=record_completion,
+    )
+    scheduler.inbox.put(IncomingMessage("a", "new_request", "frame-a"))
+    scheduler.inbox.put(IncomingMessage("b", "new_request", "frame-b"))
+    thread = threading.Thread(target=scheduler.start, daemon=True)
+    thread.start()
+    try:
+        assert host_started.wait(timeout=1)
+        if abort_during_host_compute:
+            receipt = scheduler.abort_and_wait("a")
+        release_host.set()
+        assert event_recorded.wait(timeout=1)
+
+        expected = ["b"] if abort_during_host_compute else ["a", "b"]
+        assert [scheduler.outbox.get(timeout=1).request_id for _ in expected] == expected
+        if not abort_during_host_compute:
+            receipt = scheduler.abort_and_wait("a")
+        assert not receipt.done()
+        assert receipt.cancel()
+        retry = scheduler.abort_and_wait("a")
+        assert retry is not receipt and not retry.done()
+
+        release_device.set()
+        retry.result(timeout=1)
+    finally:
+        release_host.set()
+        release_device.set()
+        scheduler.stop()
+        thread.join(timeout=2)
+    assert not thread.is_alive()

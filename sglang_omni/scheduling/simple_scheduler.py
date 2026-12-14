@@ -16,11 +16,15 @@ import logging
 import queue as _queue_mod
 import threading
 import time
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Protocol
 
 from sglang_omni.scheduling.messages import IncomingMessage, OutgoingMessage
 
 logger = logging.getLogger(__name__)
+
+
+class DeviceCompletion(Protocol):
+    def query(self) -> bool: ...
 
 
 class SimpleScheduler:
@@ -29,6 +33,9 @@ class SimpleScheduler:
     Supports sync and async callables for ``new_request`` messages only.
     Streaming stages should provide a dedicated scheduler implementation
     (for example ``Code2WavScheduler``) rather than rely on SimpleScheduler.
+
+    Serial GPU stages can record a completion event after each batch on their
+    compute stream. Results can be published before that event completes.
     """
 
     def __init__(
@@ -43,6 +50,7 @@ class SimpleScheduler:
         max_concurrency: int = 1,
         abort_callback: Callable[[str], None] | None = None,
         release_session_callback: Callable[[str], None] | None = None,
+        record_device_completion: Callable[[], DeviceCompletion] | None = None,
     ):
         self.inbox: _queue_mod.Queue[IncomingMessage] = _queue_mod.Queue()
         self.outbox: _queue_mod.Queue[OutgoingMessage] = _queue_mod.Queue()
@@ -65,12 +73,19 @@ class SimpleScheduler:
             raise ValueError(
                 "max_concurrency > 1 and batch_compute_fn are mutually exclusive"
             )
+        if self._max_concurrency > 1 and record_device_completion is not None:
+            raise ValueError("device completion tracking requires a serial scheduler")
         self._abort_callback = abort_callback
         self._release_session_callback = release_session_callback
         self._aborted: set[str] = set()
         self._abort_lock = threading.Lock()
-        self._computing: set[str] = set()
+        self._computing: collections.Counter[str] = collections.Counter()
         self._abort_settlements: dict[str, Future[None]] = {}
+        self._record_device_completion = record_device_completion
+        # The serial producer records events in order on its compute stream.
+        self._device_batches: collections.deque[
+            tuple[DeviceCompletion, tuple[str, ...]]
+        ] = collections.deque()
         self._running = False
         self._pending_messages: collections.deque[IncomingMessage] = collections.deque()
 
@@ -106,16 +121,24 @@ class SimpleScheduler:
             self._computing.update(msg.request_id for msg in batch)
         return batch
 
-    def _finish_compute(self, batch: list[IncomingMessage]) -> None:
+    def _finish_compute(self, request_ids: tuple[str, ...]) -> None:
         with self._abort_lock:
-            for msg in batch:
-                self._computing.discard(msg.request_id)
-                future = self._abort_settlements.pop(msg.request_id, None)
+            for request_id in request_ids:
+                self._computing[request_id] -= 1
+                if self._computing[request_id]:
+                    continue
+                del self._computing[request_id]
+                future = self._abort_settlements.pop(request_id, None)
                 if future is not None and future.set_running_or_notify_cancel():
                     future.set_result(None)
 
+    def _retire_device_batches(self) -> None:
+        while self._device_batches and self._device_batches[0][0].query():
+            _, request_ids = self._device_batches.popleft()
+            self._finish_compute(request_ids)
+
     def abort_and_wait(self, request_id: str) -> Future[None]:
-        """Abort queued work and hold the receipt until running compute returns."""
+        """Abort queued work and hold the receipt until host and device work retire."""
         self.abort(request_id)
         with self._abort_lock:
             if request_id in self._computing:
@@ -137,7 +160,7 @@ class SimpleScheduler:
         if self._pending_messages:
             return self._pending_messages.popleft()
         try:
-            return self.inbox.get(timeout=0.1)
+            return self.inbox.get(timeout=0.01 if self._device_batches else 0.1)
         except _queue_mod.Empty:
             return None
 
@@ -258,6 +281,7 @@ class SimpleScheduler:
         loop = asyncio.new_event_loop()
         try:
             while self._running:
+                self._retire_device_batches()
                 msg = self._next_message()
                 if msg is None:
                     continue
@@ -283,7 +307,12 @@ class SimpleScheduler:
                                 self.outbox,
                             )
                     finally:
-                        self._finish_compute(claimed)
+                        request_ids = tuple(msg.request_id for msg in claimed)
+                        if request_ids and self._record_device_completion is not None:
+                            event = self._record_device_completion()
+                            self._device_batches.append((event, request_ids))
+                        else:
+                            self._finish_compute(request_ids)
         finally:
             loop.close()
 
@@ -333,7 +362,7 @@ class SimpleScheduler:
                     )
                     self._emit_error(msg.request_id, exc, self.outbox)
                 finally:
-                    self._finish_compute(claimed)
+                    self._finish_compute((msg.request_id,))
 
         bridge_task = asyncio.create_task(bridge_inbox())
         worker_tasks = [

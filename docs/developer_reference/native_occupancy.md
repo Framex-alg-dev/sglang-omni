@@ -27,8 +27,9 @@ For schema `framex.runtime.v1`, `observed_at` and `last_finished_at` are Unix
 milliseconds. Any active or pending work gives `busy`. Otherwise prefix warmup
 gives `loading`, and a complete zero count gives `idle`. The Event monitor is
 busy while failed or interrupted inference or prefix prefill awaits confirmation from
-the model stages, including in-flight relay transfers for that request. If the
-first cancellation confirmation fails, Event returns `"monitor": null` and
+the model stages, including in-flight relay transfers and CUDA work on the Qwen3
+Omni image and audio encoder streams for that request. If the first
+cancellation confirmation fails, Event returns `"monitor": null` and
 retries the same request in the background. Reporting resumes after the stages
 confirm cleanup for all unresolved requests. Other cleanup failures make the
 monitor null for 300 seconds by default. Each such failure restarts the interval.
