@@ -28,6 +28,7 @@ from sglang_omni.serve.inference_gateway.speech_synthesis import (
     GatewaySpeechError,
     GatewaySpeechSynthesizer,
 )
+from sglang_omni.serve.route_report import route_report
 from sglang_omni.serve.http_request_logs import install_framex_http_logging
 from sglang_omni.serve.embedded_tts import (
     EmbeddedTTSConfig,
@@ -1877,6 +1878,9 @@ def create_inference_gateway_app(config: InferenceGatewayConfig) -> FastAPI:
             "ok": True,
             "contract": "inference-session-v4",
             "stages": {stage: True for stage in sorted(config.stages)},
+            "routes": route_report(
+                {name: stage.url for name, stage in config.stages.items()}
+            ),
             "reply_speech": config.reply_speech is not None,
             "reply_streaming_speech": config.reply_streaming_speech is not None,
         }

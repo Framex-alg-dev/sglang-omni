@@ -101,6 +101,7 @@ def main() -> None:
     )
     app = create_task_classification_app(
         TaskClassificationPipeline(model),
+        decision_url=decision_client.url,
         token=os.environ["SGLANG_OMNI_TASK_CLASSIFICATION_TOKEN"],
     )
     uvicorn.run(
