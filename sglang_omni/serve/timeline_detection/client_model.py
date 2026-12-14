@@ -7,6 +7,7 @@ import base64
 import logging
 import time
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -55,6 +56,7 @@ from .window import EventDetectionWindow, EventWindowAssembler
 
 logger = logging.getLogger(__name__)
 
+ConfirmCancellation = Callable[[str], Awaitable[None]]
 
 DIRECT_E50_PREFILL_TIMEOUT_SECONDS = 30.0
 EVENT1115_INFERENCE_INTERVAL_MS = 500
@@ -222,7 +224,10 @@ class SglangClientTimelineDetectionModel:
         self._active_window = False
         self._warming = False
         self._cancel_task: asyncio.Task[None] | None = None
-        self.cancellation_unconfirmed = False
+        self._cancellation_unconfirmed = False
+        self.on_unconfirmed_cancellation: (
+            Callable[[str, ConfirmCancellation | None], None] | None
+        ) = None
         self._generation = 0
         self._started = False
         self._closed = False
@@ -253,7 +258,7 @@ class SglangClientTimelineDetectionModel:
         Prefix prefill is initialization until it needs cancellation cleanup.
         Buffered completed outputs and waiting consumers do not count as work.
         """
-        if self.cancellation_unconfirmed:
+        if self._cancellation_unconfirmed:
             return None
         cancelling = self._cancel_task is not None and not self._cancel_task.done()
         return WorkloadSnapshot(
@@ -268,17 +273,22 @@ class SglangClientTimelineDetectionModel:
         await asyncio.shield(self._cancel_task)
 
     async def _abort_and_confirm(self, request_id: str) -> None:
+        confirm = getattr(self._client, "abort_and_wait", None)
         try:
-            abort_and_wait = getattr(self._client, "abort_and_wait", None)
-            if callable(abort_and_wait):
-                await abort_and_wait(request_id)
+            if callable(confirm):
+                await confirm(request_id)
                 return
             abort = getattr(self._client, "abort", None)
             if callable(abort):
                 await abort(request_id)
             raise RuntimeError("timeline client does not support confirmed cancellation")
         except (Exception, asyncio.CancelledError):
-            self.cancellation_unconfirmed = True
+            if self.on_unconfirmed_cancellation is None:
+                self._cancellation_unconfirmed = True
+            else:
+                self.on_unconfirmed_cancellation(
+                    request_id, confirm if callable(confirm) else None
+                )
             logger.warning(
                 "timeline backend cancellation unconfirmed request_id=%s",
                 request_id,
