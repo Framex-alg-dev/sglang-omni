@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -1062,6 +1063,18 @@ def create_encoder_prefetch_executor():
 
 
 
+def _encoder_completion_recorder(device: str) -> Callable[[], torch.cuda.Event] | None:
+    if torch.device(device).type != "cuda":
+        return None
+
+    def record() -> torch.cuda.Event:
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream(device))
+        return event
+
+    return record
+
+
 def create_image_encoder_executor(
     model_path: str,
     *,
@@ -1160,6 +1173,7 @@ def create_image_encoder_executor(
         max_batch_wait_ms=max_batch_wait_ms,
         request_cost_fn=_create_image_encoder_request_cost_fn(model),
         max_batch_cost=QWEN3_IMAGE_ENCODER_BATCH_BUDGET_BYTES,
+        record_device_completion=_encoder_completion_recorder(device),
     )
 
 
@@ -1251,6 +1265,7 @@ def create_audio_encoder_executor(
         release_session_callback=cache.release_owner,
         max_batch_size=32,
         max_batch_wait_ms=max_batch_wait_ms,
+        record_device_completion=_encoder_completion_recorder(device),
     )
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -11,7 +12,14 @@ from types import SimpleNamespace
 import httpx
 import msgpack
 import pytest
+import torch
 
+from sglang_omni.client.client import Client
+from sglang_omni.pipeline.coordinator import Coordinator
+from sglang_omni.proto import AdminResult, CompleteMessage, RequestState, SubmitMessage
+from sglang_omni.proto.admin import ACTION_ABORT_SETTLEMENT
+from sglang_omni.scheduling.messages import OutgoingMessage
+from sglang_omni.scheduling.simple_scheduler import SimpleScheduler
 from sglang_omni.serve.runtime_monitor import DecisionWorkload, WorkloadSnapshot
 from sglang_omni.serve.task_brain.service import (
     TaskBrainServiceConfig,
@@ -33,6 +41,8 @@ from sglang_omni.serve.timeline_detection.client_model import (
 from sglang_omni.serve.timeline_detection.contracts import TimelineDiscontinuity
 from sglang_omni.serve.timeline_detection.direct_e50 import DirectE50Profile
 from sglang_omni.serve.timeline_detection.service import create_timeline_detection_app
+from tests.unit_test.fixtures.pipeline_fakes import FakeRelay, make_stage_payload
+from tests.unit_test.pipeline.helpers import make_stage
 from tests.unit_test.serve.task_classification.test_service import _body
 from tests.unit_test.serve.task_classification.test_task_brain_service import _payload
 from tests.unit_test.serve.timeline_detection.test_client_model import (
@@ -488,6 +498,10 @@ class BlockingCompletion(BlockingRouter):
     async def completion(self, request, **kwargs):
         return SimpleNamespace(text=await self.classify(request))
 
+    async def abort_and_wait(self, request_id):
+        # The fake completion finishes cancellation before its caller returns.
+        assert self.cancel_release.is_set()
+
 
 @pytest.mark.asyncio
 async def test_decision_services_health_aggregates_classifier_and_brain_admission():
@@ -682,6 +696,384 @@ async def test_window_failure_cancellation_and_close(monkeypatch, outcome):
         await asyncio.gather(waiter, return_exceptions=True)
     await model.close()
     assert model.workload_snapshot() == WorkloadSnapshot(0, 0)
+
+
+@pytest.fixture
+def event_coordinator(monkeypatch):
+    coordinator = Coordinator(
+        "inproc://event-complete", "inproc://event-abort",
+        entry_stage="encode", terminal_stages=["decode"],
+    )
+    for stage in ("encode", "decode"):
+        coordinator.register_stage(stage, f"inproc://event-{stage}")
+    submitted = asyncio.Queue()
+    admin = asyncio.Queue()
+    aborts = []
+
+    async def submit(_stage, _endpoint, message):
+        submitted.put_nowait(message.request_id)
+
+    async def send_admin(stage, _endpoint, message):
+        admin.put_nowait((stage, message.operation))
+
+    async def broadcast_abort(message):
+        aborts.append(message.request_id)
+
+    monkeypatch.setattr(coordinator, "_running", True)
+    monkeypatch.setattr(coordinator.control_plane, "submit_to_stage", submit)
+    monkeypatch.setattr(coordinator.control_plane, "send_admin", send_admin)
+    monkeypatch.setattr(coordinator.control_plane, "broadcast_abort", broadcast_abort)
+    monkeypatch.setattr(timeline_module, "encode_hc_video_mp4", lambda *a, **k: b"video")
+    profile = DirectE50Profile(
+        "test-system", "test-user", "test-prompt", protocol="direct-1115-v1"
+    )
+    monkeypatch.setattr(
+        DirectE50Profile, "from_environment", classmethod(lambda *a, **k: profile)
+    )
+    return coordinator, submitted, admin, aborts
+
+
+async def event_cancellation_receipts(admin, request_id):
+    receipts = []
+    for _ in range(2):
+        stage, operation = await settled(admin.get())
+        assert operation.action == ACTION_ABORT_SETTLEMENT
+        assert operation.payload == {"request_id": request_id}
+        receipts.append(
+            AdminResult(
+                op_id=operation.op_id, stage=stage, action=operation.action,
+                success=True, data={"request_cleanup_confirmed": True},
+            )
+        )
+    assert {receipt.stage for receipt in receipts} == {"encode", "decode"}
+    return receipts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["confirmed", "unconfirmed", "timeout"])
+async def test_event_disconnect_waits_for_stage_cleanup(monkeypatch, event_coordinator, outcome):
+    coordinator, submitted, admin, aborts = event_coordinator
+    clock = [0.0]
+    monkeypatch.setattr(timeline_service, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(timeline_service, "CANCELLATION_RETRY_SECONDS", 0.01)
+    models = []
+
+    def factory(request):
+        client = Client(coordinator)
+        # Isolate window inference. Prefix cancellation is covered separately.
+        monkeypatch.setattr(client, "prefill_completion_prefix", None)
+        model = SglangClientTimelineDetectionModel(client, request, model_version="test")
+        models.append(model)
+        return model
+
+    app = create_timeline_detection_app(
+        factory, token="test-health-token", cleanup_failure_ttl_seconds=1,
+    )
+    async with app.router.lifespan_context(app), http(app) as health:
+        socket = await timeline_socket(app)
+        await feed_first_window(models[0])
+        request_id = await settled(submitted.get())
+        socket.disconnect()
+
+        first, last = await event_cancellation_receipts(admin, request_id)
+        coordinator._handle_admin_result(first)
+        await monitor(health, 1, 0, "window_task")
+        assert coordinator.get_request_info(request_id).state == RequestState.RUNNING
+        assert not socket.task.done()
+
+        if outcome == "confirmed":
+            other_socket = await timeline_socket(app)
+            await feed_first_window(models[1])
+            other_id = await settled(submitted.get())
+            assert other_id != request_id
+            await monitor(health, 2, 0, "window_task")
+        elif outcome == "unconfirmed":
+            last.data["request_cleanup_confirmed"] = False
+
+        if outcome != "timeout":
+            coordinator._handle_admin_result(last)
+        await settled(socket.task)
+        assert coordinator.get_request_info(request_id) is None
+        if outcome == "confirmed":
+            assert not aborts
+            assert coordinator.get_request_info(other_id).state == RequestState.RUNNING
+            await monitor(health, 1, 0, "window_task")
+            other_socket.disconnect()
+            for receipt in await event_cancellation_receipts(admin, other_id):
+                coordinator._handle_admin_result(receipt)
+            await settled(other_socket.task)
+            await monitor(health, 0, 0, "window_task")
+        else:
+            assert aborts == [request_id]
+            for now in (0.0, 2.0):
+                clock[0] = now
+                value = (await health.get("/health")).json()
+                assert value["ok"] is True
+                assert value["monitor"] is None
+            if outcome == "timeout":
+                coordinator._handle_admin_result(last)
+            retry_receipts = await event_cancellation_receipts(admin, request_id)
+            assert retry_receipts[0].op_id != first.op_id
+            assert (await health.get("/health")).json()["monitor"] is None
+            for receipt in retry_receipts:
+                coordinator._handle_admin_result(receipt)
+
+            async def recovered():
+                while (await health.get("/health")).json()["monitor"] is None:
+                    await asyncio.sleep(0)
+
+            await settled(recovered())
+            await monitor(health, 0, 0, "window_task")
+
+
+@pytest.mark.asyncio
+async def test_event_backend_error_waits_for_parallel_stage_cleanup(monkeypatch, event_coordinator):
+    coordinator, submitted, admin, aborts = event_coordinator
+    compute_started = asyncio.Event()
+    release_compute = threading.Event()
+    loop = asyncio.get_running_loop()
+    models = []
+
+    def encode(payload):
+        loop.call_soon_threadsafe(compute_started.set)
+        if not release_compute.wait(timeout=5):
+            raise TimeoutError("test did not release encoder")
+        return payload
+
+    encode_stage = make_stage(name="encode", scheduler=SimpleScheduler(encode))
+    original_broadcast = coordinator.control_plane.broadcast_abort
+    original_send_admin = coordinator.control_plane.send_admin
+
+    async def broadcast(message):
+        encode_stage._on_abort(message.request_id)
+        await original_broadcast(message)
+
+    async def send_admin(stage, endpoint, message):
+        if stage == "encode":
+            await encode_stage._handle_message(message)
+        await original_send_admin(stage, endpoint, message)
+
+    async def admin_result(message):
+        coordinator._handle_admin_result(message.result)
+
+    def factory(request):
+        client = Client(coordinator)
+        monkeypatch.setattr(client, "prefill_completion_prefix", None)
+        model = SglangClientTimelineDetectionModel(client, request, model_version="test")
+        models.append(model)
+        return model
+
+    monkeypatch.setattr(coordinator.control_plane, "broadcast_abort", broadcast)
+    monkeypatch.setattr(coordinator.control_plane, "send_admin", send_admin)
+    monkeypatch.setattr(
+        encode_stage.control_plane, "send_admin_result", admin_result, raising=False
+    )
+    app = create_timeline_detection_app(factory, token="test-health-token")
+    await encode_stage.start()
+    try:
+        async with app.router.lifespan_context(app), http(app) as health:
+            socket = await timeline_socket(app)
+            await feed_first_window(models[0])
+            request_id = await settled(submitted.get())
+            await encode_stage._on_submit(
+                SubmitMessage(request_id, make_stage_payload(request_id=request_id))
+            )
+            await settled(compute_started.wait())
+            await coordinator._handle_completion(
+                CompleteMessage(
+                    request_id, "decode", False, error="parallel pipeline stage failed"
+                )
+            )
+            receipts = await event_cancellation_receipts(admin, request_id)
+            coordinator._handle_admin_result(
+                next(receipt for receipt in receipts if receipt.stage == "decode")
+            )
+            assert coordinator.get_request_info(request_id) is None
+            assert aborts == [request_id]
+            await monitor(health, 1, 0, "window_task")
+            assert socket.outgoing.empty()
+
+            release_compute.set()
+            assert (await socket.receive())["code"] == "model_failure"
+            socket.disconnect()
+            await settled(socket.task)
+            await monitor(health, 0, 0, "window_task")
+    finally:
+        release_compute.set()
+        await encode_stage.stop()
+
+
+@pytest.mark.asyncio
+async def test_event_disconnect_waits_for_real_stage_relay(monkeypatch, event_coordinator):
+    coordinator, submitted, admin, aborts = event_coordinator
+    reading = asyncio.Event()
+    release_read = asyncio.Event()
+    writing_finished = asyncio.Event()
+    release_write = asyncio.Event()
+    receipts = asyncio.Queue()
+
+    class HeldRelay(FakeRelay):
+        async def put_async(self, *args, **kwargs):
+            op = await super().put_async(*args, **kwargs)
+            wait_for_completion = op.wait_for_completion
+
+            async def finish(timeout):
+                writing_finished.set()
+                await release_write.wait()
+                await wait_for_completion(timeout)
+
+            op.wait_for_completion = finish
+            return op
+
+        async def get_async(self, *args, **kwargs):
+            reading.set()
+            await release_read.wait()
+            return await super().get_async(*args, **kwargs)
+
+    relay = HeldRelay()
+    endpoints = {"encode": "inproc://encode", "decode": "inproc://decode"}
+    encode = make_stage(
+        name="encode", relay=relay, endpoints=endpoints,
+        get_next=lambda *_: "decode", scheduler=SimpleScheduler(lambda payload: payload),
+    )
+    decode = make_stage(
+        name="decode", relay=relay, endpoints=endpoints,
+        scheduler=SimpleScheduler(lambda payload: payload),
+    )
+    stages = {"encode": encode, "decode": decode}
+    models = []
+
+    def factory(request):
+        client = Client(coordinator)
+        monkeypatch.setattr(client, "prefill_completion_prefix", None)
+        model = SglangClientTimelineDetectionModel(client, request, model_version="test")
+        models.append(model)
+        return model
+
+    async def send_payload(_target, _endpoint, message):
+        decode._schedule_receive_task(message)
+
+    async def send_ack(_target, _endpoint, message):
+        encode._comm.ack_transfer(message)
+
+    async def send_admin(stage, _endpoint, message):
+        await stages[stage]._handle_message(message)
+        admin.put_nowait(stage)
+
+    async def admin_result(message):
+        receipts.put_nowait(message.result.stage)
+        coordinator._handle_admin_result(message.result)
+
+    monkeypatch.setattr(encode.control_plane, "send_to_stage", send_payload)
+    monkeypatch.setattr(decode.control_plane, "send_to_stage", send_ack)
+    monkeypatch.setattr(coordinator.control_plane, "send_admin", send_admin)
+    for stage in stages.values():
+        monkeypatch.setattr(stage.control_plane, "send_admin_result", admin_result, raising=False)
+
+    app = create_timeline_detection_app(factory, token="test-health-token")
+    encode._running = True
+    outbox = asyncio.create_task(encode._drain_outbox_external())
+    try:
+        async with app.router.lifespan_context(app), http(app) as health:
+            socket = await timeline_socket(app)
+            await feed_first_window(models[0])
+            request_id = await settled(submitted.get())
+            encode._active_requests.add(request_id)
+            payload = make_stage_payload(request_id=request_id, data={"data": torch.arange(4)})
+            encode.scheduler.outbox.put(OutgoingMessage(request_id, "result", payload))
+            await settled(reading.wait())
+            socket.disconnect()
+            assert {await settled(admin.get()), await settled(admin.get())} == {"encode", "decode"}
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(socket.task), timeout=0.05)
+            await monitor(health, 1, 0, "window_task")
+            release_read.set()
+            await settled(writing_finished.wait())
+            assert await settled(receipts.get()) == "decode"
+            assert receipts.empty()
+            await monitor(health, 1, 0, "window_task")
+            release_write.set()
+            await settled(socket.task)
+            await monitor(health, 0, 0, "window_task")
+            assert not decode._receive_tasks
+            assert not encode._comm._pending
+            assert decode.scheduler.inbox.empty()
+            assert not aborts
+    finally:
+        release_read.set()
+        release_write.set()
+        outbox.cancel()
+        await asyncio.gather(outbox, return_exceptions=True)
+        encode._comm.close()
+        decode._comm.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["cancel", "disconnect", "timeout"])
+async def test_event_prefix_cleanup_keeps_monitor_busy(monkeypatch, event_coordinator, interruption):
+    coordinator, submitted, admin, aborts = event_coordinator
+
+    def factory(request):
+        return SglangClientTimelineDetectionModel(
+            Client(coordinator), request, model_version="test",
+        )
+
+    if interruption == "timeout":
+        monkeypatch.setattr(timeline_module, "DIRECT_E50_PREFILL_TIMEOUT_SECONDS", 0.1)
+    app = create_timeline_detection_app(factory, token="test-health-token")
+    async with http(app) as health:
+        socket = Socket(app, "/v1/timeline")
+        await socket.accepted()
+        socket.send(_session_start())
+        request_id = await settled(submitted.get())
+        await monitor(health, 0, 0, "window_task", state="loading")
+        if interruption == "cancel":
+            socket.task.cancel()
+        elif interruption == "disconnect":
+            # A pipelined header must not prevent the reader from seeing disconnect.
+            socket.send({"type": "session.close"})
+            socket.disconnect()
+        receipts = await event_cancellation_receipts(admin, request_id)
+        await monitor(health, 1, 0, "window_task")
+        for receipt in receipts:
+            coordinator._handle_admin_result(receipt)
+        if interruption == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await settled(socket.task)
+        else:
+            if interruption == "timeout":
+                assert (await socket.receive())["type"] == "session.ready"
+                socket.disconnect()
+            else:
+                assert socket.outgoing.empty()
+            await settled(socket.task)
+        assert not aborts
+        assert coordinator.get_request_info(request_id) is None
+        await monitor(health, 0, 0, "window_task")
+
+
+@pytest.mark.asyncio
+async def test_timeline_keeps_pipelined_message_during_start():
+    starting = asyncio.Event()
+    release = asyncio.Event()
+
+    class StartingModel(SnapshotModel):
+        async def start(self, request):
+            starting.set()
+            await release.wait()
+            await super().start(request)
+
+    app = create_timeline_detection_app(lambda _: StartingModel(), token="test-health-token")
+    socket = Socket(app, "/v1/timeline")
+    await socket.accepted()
+    socket.send(_session_start())
+    await settled(starting.wait())
+    socket.send({"type": "session.close"})
+    release.set()
+    assert (await socket.receive())["type"] == "session.ready"
+    assert (await socket.receive())["type"] == "session.closed"
+    socket.disconnect()
+    await settled(socket.task)
 
 
 @pytest.mark.asyncio

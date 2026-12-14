@@ -153,6 +153,8 @@ class Stage:
         self._nonlocal_stream_targets: dict[str, set[str]] = {}
         self._receive_tasks: set[asyncio.Task] = set()
         self._receive_lane_tails: dict[tuple[str, str], asyncio.Future[None]] = {}
+        self._routing_request_id: str | None = None
+        self._routing_finished = asyncio.Event()
         self._scheduler_thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._scheduler_crash_error: BaseException | None = None
@@ -916,15 +918,31 @@ class Stage:
         result = await self._run_admin_operation(operation)
         await self.control_plane.send_admin_result(AdminResultMessage(result))
 
+    async def _settle_request_abort(self, request_id: str) -> None:
+        self._record_aborted_request_id(request_id)
+        self._clear_request_state(request_id)
+        await asyncio.wrap_future(self.scheduler.abort_and_wait(request_id))
+        # Clearing active state fences new routing. A route already in progress
+        # may still enqueue a relay transfer.
+        if self._routing_request_id == request_id:
+            await self._routing_finished.wait()
+        await self._comm.wait_for_request_transfers(request_id)
+        receives = [
+            asyncio.shield(tail)
+            for (rid, _), tail in self._receive_lane_tails.items()
+            if rid == request_id
+        ]
+        if receives:
+            await asyncio.gather(*receives)
+        self._comm.cleanup(request_id)
+
     async def _run_admin_operation(self, operation: Any) -> AdminResult:
         try:
             if operation.action == ACTION_ABORT_SETTLEMENT:
-                request_id = operation.payload["request_id"]
-                self._record_aborted_request_id(request_id)
-                self._comm.cleanup(request_id)
-                self._clear_request_state(request_id)
-                future = self.scheduler.abort_and_wait(request_id)
-                await asyncio.wait_for(asyncio.wrap_future(future), timeout=operation.timeout_s)
+                await asyncio.wait_for(
+                    self._settle_request_abort(operation.payload["request_id"]),
+                    timeout=operation.timeout_s,
+                )
                 return self._admin_result(
                     operation, success=True, data={"request_cleanup_confirmed": True}
                 )
@@ -1023,37 +1041,40 @@ class Stage:
             if out.request_id not in self._active_requests:
                 continue
 
-            if out.type == "result":
-                await self._route_result(out.request_id, out.data)
-            elif out.type == "stream":
-                if out.target is None:
-                    if self._stream_targets:
-                        await asyncio.gather(
-                            *(
-                                self._send_stream_to_target(
-                                    out.request_id,
-                                    out.data,
-                                    target,
-                                    out.metadata,
+            self._routing_request_id = out.request_id
+            self._routing_finished.clear()
+            try:
+                if out.type == "result":
+                    await self._route_result(out.request_id, out.data)
+                elif out.type == "stream":
+                    if out.target is None:
+                        if self._stream_targets:
+                            await asyncio.gather(
+                                *(
+                                    self._send_stream_to_target(
+                                        out.request_id,
+                                        out.data,
+                                        target,
+                                        out.metadata,
+                                    )
+                                    for target in self._stream_targets
                                 )
-                                for target in self._stream_targets
                             )
-                        )
+                        else:
+                            await self._send_stream_to_coordinator(
+                                out.request_id,
+                                out.data,
+                                out.metadata,
+                            )
                     else:
-                        await self._send_stream_to_coordinator(
-                            out.request_id,
-                            out.data,
-                            out.metadata,
+                        await self._send_stream_to_target(
+                            out.request_id, out.data, out.target, out.metadata,
                         )
-                else:
-                    await self._send_stream_to_target(
-                        out.request_id,
-                        out.data,
-                        out.target,
-                        out.metadata,
-                    )
-            elif out.type == "error":
-                await self._send_failure(out.request_id, str(out.data))
+                elif out.type == "error":
+                    await self._send_failure(out.request_id, str(out.data))
+            finally:
+                self._routing_request_id = None
+                self._routing_finished.set()
 
     async def _drain_outbox_follower(self) -> None:
         """Drain follower outbox without emitting external stage traffic."""

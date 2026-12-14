@@ -7,7 +7,7 @@ import base64
 import logging
 import time
 from collections import OrderedDict
-from contextlib import suppress
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -56,6 +56,7 @@ from .window import EventDetectionWindow, EventWindowAssembler
 
 logger = logging.getLogger(__name__)
 
+ConfirmCancellation = Callable[[str], Awaitable[None]]
 
 DIRECT_E50_PREFILL_TIMEOUT_SECONDS = 30.0
 EVENT1115_INFERENCE_INTERVAL_MS = 500
@@ -91,6 +92,8 @@ class CompletionClient(Protocol):
         *,
         request_id: str,
     ) -> bool: ...
+
+    async def abort_and_wait(self, request_id: str) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -220,6 +223,11 @@ class SglangClientTimelineDetectionModel:
         self._worker: asyncio.Task[None] | None = None
         self._active_window = False
         self._warming = False
+        self._cancel_task: asyncio.Task[None] | None = None
+        self._cancellation_unconfirmed = False
+        self.on_unconfirmed_cancellation: (
+            Callable[[str, ConfirmCancellation | None], None] | None
+        ) = None
         self._generation = 0
         self._started = False
         self._closed = False
@@ -242,34 +250,66 @@ class SglangClientTimelineDetectionModel:
             name=f"timeline-inference-{request.session_id}",
         )
 
-    def workload_snapshot(self) -> WorkloadSnapshot:
+    def workload_snapshot(self) -> WorkloadSnapshot | None:
         """Read on the owning event loop without consuming or renewing work.
 
         Active spans dequeue through output publication (including retries,
         shared-backend waiting and cancellation cleanup), across generations.
-        Prefill is initialization, not a window task. Buffered completed outputs
-        and consumers waiting for observations are not unfinished windows.
+        Prefix prefill is initialization until it needs cancellation cleanup.
+        Buffered completed outputs and waiting consumers do not count as work.
         """
+        if self._cancellation_unconfirmed:
+            return None
+        cancelling = self._cancel_task is not None and not self._cancel_task.done()
         return WorkloadSnapshot(
-            active=int(self._active_window),
+            active=int(self._active_window or cancelling),
             pending=self._windows.qsize(),
             warming=self._warming,
         )
+
+    async def _settle_backend_cancellation(self, request_id: str) -> None:
+        # Keep the acknowledgment alive if the task awaiting it is cancelled again.
+        self._cancel_task = asyncio.create_task(self._abort_and_confirm(request_id))
+        await asyncio.shield(self._cancel_task)
+
+    async def _abort_and_confirm(self, request_id: str) -> None:
+        confirm = getattr(self._client, "abort_and_wait", None)
+        try:
+            if callable(confirm):
+                await confirm(request_id)
+                return
+            abort = getattr(self._client, "abort", None)
+            if callable(abort):
+                await abort(request_id)
+            raise RuntimeError("timeline client does not support confirmed cancellation")
+        except (Exception, asyncio.CancelledError):
+            if self.on_unconfirmed_cancellation is None:
+                self._cancellation_unconfirmed = True
+            else:
+                self.on_unconfirmed_cancellation(
+                    request_id, confirm if callable(confirm) else None
+                )
+            logger.warning(
+                "timeline backend cancellation unconfirmed request_id=%s",
+                request_id,
+                exc_info=True,
+            )
 
     async def _prewarm_direct_e50_prefix(self) -> bool:
         profile = self._direct_e50
         prefill = getattr(self._client, "prefill_completion_prefix", None)
         if profile is None or not callable(prefill):
             return False
-        request_id = (
+        logical_request_id = (
             f"timeline:{self._start.session_id}:{self._start.observer_epoch}:"
             "prefix-prefill"
         )
+        request_id = f"{logical_request_id}:{new_request_id()}"
         request = build_direct_e50_prefill_request(
             profile=profile,
             model_id=self.model_id,
             session_id=self._start.session_id,
-            logical_request_id=request_id,
+            logical_request_id=logical_request_id,
         )
         started = time.perf_counter()
         try:
@@ -279,11 +319,11 @@ class SglangClientTimelineDetectionModel:
                     timeout=DIRECT_E50_PREFILL_TIMEOUT_SECONDS,
                 )
             )
+        except asyncio.CancelledError:
+            await self._settle_backend_cancellation(request_id)
+            raise
         except Exception as exc:
-            abort = getattr(self._client, "abort", None)
-            if callable(abort):
-                with suppress(Exception):
-                    await abort(request_id)
+            await self._settle_backend_cancellation(request_id)
             logger.warning(
                 "timeline prefix prefill failed session_id=%s request_id=%s "
                 "error=%s",
@@ -357,6 +397,8 @@ class SglangClientTimelineDetectionModel:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
         self._worker = None
+        if self._cancel_task is not None:
+            await asyncio.shield(self._cancel_task)
         _drain(self._windows)
         _drain(self._outputs)
         await asyncio.to_thread(self._artifacts.close)
@@ -567,9 +609,11 @@ class SglangClientTimelineDetectionModel:
                 model_version=self.model_version,
                 input_prepare_ms=round(input_build_ms, 3),
             )
+            # Client-supplied session and window coordinates can repeat on reconnect.
+            model_operation_id = f"{logical_request_id}:{work.request_id}:{attempt + 1}"
             archive_context = {
                 "request_id": log_context.request_id,
-                "provider_request_id": f"{logical_request_id}:{attempt + 1}",
+                "provider_request_id": model_operation_id,
                 "root_session_id": log_context.root_session_id,
                 "agent_session_id": log_context.agent_session_id,
                 "turn_id": log_context.turn_id,
@@ -596,7 +640,6 @@ class SglangClientTimelineDetectionModel:
             inference_started = time.perf_counter()
             archive_started = time.time()
             try:
-                model_operation_id = f"{logical_request_id}:{attempt + 1}"
                 async with model_request_log(
                     "omni-event-worker",
                     "timeline_model_call",
@@ -612,10 +655,16 @@ class SglangClientTimelineDetectionModel:
                         "input_prepare_ms": round(input_build_ms, 3),
                     },
                 ):
-                    result = await self._client.completion(
-                        request,
-                        request_id=model_operation_id,
-                    )
+                    try:
+                        result = await self._client.completion(
+                            request,
+                            request_id=model_operation_id,
+                        )
+                    except (Exception, asyncio.CancelledError):
+                        # A failed stage can report before parallel stages
+                        # finish handling the coordinator's best-effort abort.
+                        await self._settle_backend_cancellation(model_operation_id)
+                        raise
             except (Exception, asyncio.CancelledError) as exc:
                 get_model_io_recorder("event").record(
                     stage="event",
@@ -638,7 +687,7 @@ class SglangClientTimelineDetectionModel:
                     result={
                         "status": "cancelled" if isinstance(exc, asyncio.CancelledError) else "model_failure",
                         "error_type": type(exc).__name__,
-                        "request_id": f"{logical_request_id}:{attempt + 1}",
+                        "request_id": model_operation_id,
                         "raw_output": None,
                     },
                 )
@@ -716,7 +765,7 @@ class SglangClientTimelineDetectionModel:
                     result={
                         "status": "invalid_output", "raw_output": raw_output,
                         "error_type": type(exc).__name__,
-                        "request_id": f"{logical_request_id}:{attempt + 1}",
+                        "request_id": model_operation_id,
                         "inference_ms": inference_ms,
                     },
                 )

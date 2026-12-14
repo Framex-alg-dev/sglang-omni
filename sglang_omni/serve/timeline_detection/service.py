@@ -7,7 +7,9 @@ import hmac
 import json
 import logging
 import time
+from collections import deque
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any
@@ -20,6 +22,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from sglang_omni.serve.http_request_logs import install_framex_http_logging
 from sglang_omni.serve.runtime_monitor import WorkloadSnapshot
+from .client_model import ConfirmCancellation, SglangClientTimelineDetectionModel
 from .contracts import (
     CONTRACT_VERSION,
     MediaKind,
@@ -41,6 +44,7 @@ from sglang_omni.utils.model_trace_logs import emit_model_trace
 
 
 TimelineModelFactory = Callable[[TimelineSessionStart], TimelineDetectionModel]
+CANCELLATION_RETRY_SECONDS = 1.0
 
 
 @dataclass(frozen=True)
@@ -78,13 +82,48 @@ def create_timeline_detection_app(
         raise ValueError("timeline service queue limits must be positive")
     if not 0 < cleanup_failure_ttl_seconds < float("inf"):
         raise ValueError("timeline cleanup failure TTL must be positive and finite")
-    app = FastAPI(title="sglang-omni-timeline-detection", version="1")
-    install_framex_http_logging(app, service="omni-event-worker")
     # Strong references include starting models and models still closing after
     # their socket goes away.
     models: dict[object, TimelineDetectionModel] = {}
+    starting_models: set[object] = set()
     cleanup_failed_at: float | None = None
     cleanup_tasks: set[asyncio.Task[None]] = set()
+    unconfirmed_cancellations: dict[str, ConfirmCancellation | None] = {}
+    cancellation_retry: asyncio.Task[None] | None = None
+
+    async def retry_cancellations() -> None:
+        while any(confirm is not None for confirm in unconfirmed_cancellations.values()):
+            await asyncio.sleep(CANCELLATION_RETRY_SECONDS)
+            for request_id, confirm in tuple(unconfirmed_cancellations.items()):
+                if confirm is None:
+                    continue
+                try:
+                    await confirm(request_id)
+                except Exception:
+                    # Coordinator logs the failed confirmation. Keep this ID
+                    # pending so no later poll can infer idle from an empty set.
+                    continue
+                unconfirmed_cancellations.pop(request_id, None)
+
+    def record_unconfirmed_cancellation(
+        request_id: str, confirm: ConfirmCancellation | None
+    ) -> None:
+        nonlocal cancellation_retry
+        unconfirmed_cancellations[request_id] = confirm
+        if confirm is not None and (cancellation_retry is None or cancellation_retry.done()):
+            cancellation_retry = asyncio.create_task(retry_cancellations())
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            if cancellation_retry is not None:
+                cancellation_retry.cancel()
+                await asyncio.gather(cancellation_retry, return_exceptions=True)
+
+    app = FastAPI(title="sglang-omni-timeline-detection", version="1", lifespan=lifespan)
+    install_framex_http_logging(app, service="omni-event-worker")
 
     def cleanup_failure_blocks_monitor() -> bool:
         return cleanup_failed_at is not None and (
@@ -97,9 +136,9 @@ def create_timeline_detection_app(
         supplied = request.headers.get("authorization", "")
         if not hmac.compare_digest(supplied, f"Bearer {token}"):
             raise HTTPException(status_code=404, detail="not found")
-        snapshot = (
-            None if cleanup_failure_blocks_monitor() else _workload_snapshot(models)
-        )
+        snapshot = None
+        if not unconfirmed_cancellations and not cleanup_failure_blocks_monitor():
+            snapshot = _workload_snapshot(models, warming=bool(starting_models))
         return JSONResponse({
             "ok": True,
             "contract_version": CONTRACT_VERSION,
@@ -122,6 +161,9 @@ def create_timeline_detection_app(
         model_key = object()
         started = False
         close_task: asyncio.Task[None] | None = None
+        start_task: asyncio.Task[None] | None = None
+        receive_task: asyncio.Task[dict[str, Any]] | None = None
+        startup_frames: deque[dict[str, Any]] = deque()
         reported_error: Exception | None = None
         worker: asyncio.Task[None] | None = None
         observation_worker: asyncio.Task[None] | None = None
@@ -169,6 +211,20 @@ def create_timeline_detection_app(
         async def send_json(payload: dict[str, Any]) -> None:
             async with send_lock:
                 await websocket.send_json(payload)
+
+        async def receive_frame() -> dict[str, Any]:
+            nonlocal receive_task
+            if startup_frames:
+                return startup_frames.popleft()
+            if receive_task is not None:
+                frame = await receive_task
+                receive_task = None
+                return frame
+            return await websocket.receive()
+
+        def raise_if_disconnected(frame: dict[str, Any]) -> None:
+            if frame["type"] == "websocket.disconnect":
+                raise WebSocketDisconnect(frame["code"], frame.get("reason"))
 
         async def report_model_failure(exc: BaseException) -> None:
             while not work_queue.empty():
@@ -321,9 +377,38 @@ def create_timeline_detection_app(
                 connection_type="timeline",
             )
             model = model_factory(start)
+            if isinstance(model, SglangClientTimelineDetectionModel):
+                model.on_unconfirmed_cancellation = record_unconfirmed_cancellation
             models[model_key] = model
             session = TimelineDetectionSession(start, model)
-            await session.start()
+            starting_models.add(model_key)
+            start_task = asyncio.create_task(session.start())
+            start_task.add_done_callback(lambda _: starting_models.discard(model_key))
+            receive_task = asyncio.create_task(websocket.receive())
+            startup_bytes = 0
+            while True:
+                completed, _ = await asyncio.wait(
+                    (start_task, receive_task), return_when=asyncio.FIRST_COMPLETED
+                )
+                if receive_task in completed:
+                    frame = receive_task.result()
+                    raise_if_disconnected(frame)
+                    # Preserve pipelined frames for the normal protocol parser.
+                    startup_bytes += len(frame.get("bytes") or b"") + len(
+                        (frame.get("text") or "").encode("utf-8")
+                    )
+                    if (
+                        len(startup_frames) >= max_pending_chunks
+                        or startup_bytes > max_pending_bytes
+                    ):
+                        raise _TimelineRequestError(
+                            "media_queue_full", "timeline startup queue is full"
+                        )
+                    startup_frames.append(frame)
+                    receive_task = asyncio.create_task(websocket.receive())
+                if start_task in completed:
+                    break
+            await start_task
             started = True
             diagnostics = TimelineIngressDiagnostics(start)
             diagnostic_worker = asyncio.create_task(
@@ -360,7 +445,9 @@ def create_timeline_detection_app(
             )
             while True:
                 phase = "message"
-                message = _object(await websocket.receive_json(), "timeline message")
+                frame = await receive_frame()
+                raise_if_disconnected(frame)
+                message = _object(json.loads(frame["text"]), "timeline message")
                 message_type = message.get("type")
                 if message_type == "media":
                     phase = "media"
@@ -369,7 +456,9 @@ def create_timeline_detection_app(
                         raise _TimelineRequestError(
                             "media_size_limit", "payload_bytes is outside the service limit"
                         )
-                    payload = await websocket.receive_bytes()
+                    frame = await receive_frame()
+                    raise_if_disconnected(frame)
+                    payload = frame["bytes"]
                     if len(payload) != declared_bytes:
                         raise _TimelineRequestError(
                             "media_length_mismatch", "binary payload length does not match header"
@@ -432,7 +521,7 @@ def create_timeline_detection_app(
                         }
                     )
                     await websocket.close(code=1000)
-                    await websocket.receive()
+                    await receive_frame()
                     return
                 else:
                     raise _TimelineRequestError(
@@ -498,6 +587,14 @@ def create_timeline_detection_app(
                 pass
         finally:
             try:
+                startup_tasks = [
+                    task for task in (start_task, receive_task) if task is not None
+                ]
+                for task in startup_tasks:
+                    if not task.done():
+                        task.cancel()
+                if startup_tasks:
+                    await asyncio.gather(*startup_tasks, return_exceptions=True)
                 if diagnostic_worker is not None:
                     diagnostic_worker.cancel()
                     await asyncio.gather(diagnostic_worker, return_exceptions=True)
@@ -535,9 +632,10 @@ def create_timeline_detection_app(
 
 def _workload_snapshot(
     models: dict[object, TimelineDetectionModel],
+    *,
+    warming: bool = False,
 ) -> WorkloadSnapshot | None:
     active = pending = 0
-    warming = False
     for model in models.values():
         try:
             read = getattr(model, "workload_snapshot", None)

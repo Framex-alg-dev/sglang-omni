@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 
 class _PendingTransfer(msgspec.Struct):
+    request_id: str
     ops: list[Any]
     ack: asyncio.Future[None]
     task: asyncio.Task | None = None
@@ -228,6 +229,16 @@ class CommEngine:
     def cleanup(self, request_id: str) -> None:
         self.router.cleanup(request_id)
 
+    async def wait_for_request_transfers(self, request_id: str) -> None:
+        """Wait for receiver acknowledgments and relay completion after routing ends."""
+        watchers = [
+            asyncio.shield(transfer.task)
+            for transfer in self._pending.values()
+            if transfer.request_id == request_id and transfer.task is not None
+        ]
+        if watchers:
+            await asyncio.gather(*watchers)
+
     def close(self) -> None:
         self._closed = True
         for task in self._send_workers.values():
@@ -311,7 +322,7 @@ class CommEngine:
             )
             write_ms = _comm_elapsed_ms(write_start)
             object_id = data_ref.object_id
-            self._register_pending(object_id, [op])
+            self._register_pending(object_id, job.request_id, [op])
             control_start = _comm_now_ns()
             await job.control_plane.send_to_stage(
                 job.to_stage,
@@ -363,7 +374,7 @@ class CommEngine:
             )
             write_ms = _comm_elapsed_ms(write_start)
             object_id = data_ref.object_id
-            self._register_pending(object_id, ops)
+            self._register_pending(object_id, job.request_id, ops)
             control_start = _comm_now_ns()
             await job.control_plane.send_to_stage(
                 job.target_stage,
@@ -398,10 +409,11 @@ class CommEngine:
             if not job.ready.done():
                 job.ready.set_exception(exc)
 
-    def _register_pending(self, object_id: str, ops: list[Any]) -> None:
+    def _register_pending(self, object_id: str, request_id: str, ops: list[Any]) -> None:
         if object_id in self._pending:
             raise RuntimeError(f"duplicate pending transfer {object_id!r}")
         self._pending[object_id] = _PendingTransfer(
+            request_id=request_id,
             ops=ops,
             ack=asyncio.get_running_loop().create_future(),
         )

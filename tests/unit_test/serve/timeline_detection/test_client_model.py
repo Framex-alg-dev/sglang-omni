@@ -158,7 +158,8 @@ async def test_direct_e50_prewarms_static_prefix_before_inference(
 
     assert len(client.prefill_calls) == 1
     request, request_id = client.prefill_calls[0]
-    assert request_id == "timeline:session-1:0:prefix-prefill"
+    assert request.metadata["logical_request_id"] == "timeline:session-1:0:prefix-prefill"
+    assert request_id.startswith("timeline:session-1:0:prefix-prefill:req_")
     assert request.messages[0].content == profile.system_prompt
     assert request.metadata["videos"] == []
     assert request.metadata["audios"] == []

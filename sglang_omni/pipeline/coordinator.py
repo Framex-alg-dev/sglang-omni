@@ -428,11 +428,22 @@ class Coordinator:
 
         # Submit to entry stage
         entry_info = self._stages[self.entry_stage]
-        await self.control_plane.submit_to_stage(
-            self.entry_stage,
-            entry_info.control_endpoint,
-            SubmitMessage(request_id=request_id, data=payload),
-        )
+        try:
+            await self.control_plane.submit_to_stage(
+                self.entry_stage,
+                entry_info.control_endpoint,
+                SubmitMessage(request_id=request_id, data=payload),
+            )
+        except asyncio.CancelledError:
+            if stream_queue is None:
+                # submit() has not reached its future waiter yet. Keep the
+                # request record for cancellation if the send reached a stage.
+                self._completion_futures.pop(request_id, None)
+                if future.done() and not future.cancelled():
+                    future.exception()
+                else:
+                    future.cancel()
+            raise
 
         # Update state
         info = self._requests.get(request_id)

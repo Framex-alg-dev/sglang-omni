@@ -50,8 +50,8 @@ async def test_retry_and_queued_output_keep_one_window_operation():
         assert result.root_session_id == "canonical-call"
         assert first.agent_session_id == retry.agent_session_id == "sess-browser-1"
         assert first.turn_id == retry.turn_id == result.turn_id == "timeline:session-1:0:0:3000"
-        assert client.calls[0][1] == "timeline:session-1:0:0:3000:1"
-        assert client.calls[1][1] == "timeline:session-1:0:0:3000:2"
+        assert client.calls[0][1] == f"{result.turn_id}:{result.request_id}:1"
+        assert client.calls[1][1] == f"{result.turn_id}:{result.request_id}:2"
     finally:
         await model.close()
 
