@@ -799,17 +799,16 @@ def test_cancelled_submit_releases_future_before_confirmed_abort(monkeypatch) ->
         monkeypatch.setattr(control_plane, "send_admin", send_admin)
         await coordinator.start()
         request = asyncio.create_task(coordinator.submit("camera", {"text": "test"}))
-        async with asyncio.timeout(1):
-            await entered.wait()
-            future = coordinator._completion_futures["camera"]
-            request.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await request
-            assert future.cancelled()
-            assert "camera" not in coordinator._completion_futures
-            assert coordinator.get_request_info("camera") is not None
-            await coordinator.abort_and_wait("camera")
-            assert coordinator.get_request_info("camera") is None
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        future = coordinator._completion_futures["camera"]
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(request, timeout=1)
+        assert future.cancelled()
+        assert "camera" not in coordinator._completion_futures
+        assert coordinator.get_request_info("camera") is not None
+        await asyncio.wait_for(coordinator.abort_and_wait("camera"), timeout=1)
+        assert coordinator.get_request_info("camera") is None
         await coordinator.stop()
 
     asyncio.run(run())
@@ -832,17 +831,16 @@ def test_confirmed_abort_waits_for_all_stages_and_deduplicates_waiters() -> None
         model_result = coordinator._completion_futures["camera"]
         cleanup = asyncio.create_task(coordinator.abort_and_wait("camera"))
         duplicate = asyncio.create_task(coordinator.abort_and_wait("camera"))
-        async with asyncio.timeout(1):
-            for expected in ("encode", "thinker"):
-                stage, operation = await sent.get()
-                assert stage == expected
-                assert operation.payload == {"request_id": "camera"}
-                assert not cleanup.done() and not model_result.done()
-                coordinator._handle_admin_result(AdminResult(
-                    op_id=operation.op_id, stage=stage, action=operation.action, success=True,
-                    data={"request_cleanup_confirmed": True},
-                ))
-            await asyncio.gather(cleanup, duplicate)
+        for expected in ("encode", "thinker"):
+            stage, operation = await asyncio.wait_for(sent.get(), timeout=1)
+            assert stage == expected
+            assert operation.payload == {"request_id": "camera"}
+            assert not cleanup.done() and not model_result.done()
+            coordinator._handle_admin_result(AdminResult(
+                op_id=operation.op_id, stage=stage, action=operation.action, success=True,
+                data={"request_cleanup_confirmed": True},
+            ))
+        await asyncio.wait_for(asyncio.gather(cleanup, duplicate), timeout=1)
         assert sent.empty()
         assert "camera" not in coordinator._requests
         with pytest.raises(asyncio.CancelledError):
@@ -870,17 +868,16 @@ def test_slow_cleanup_does_not_block_cancelling_an_unrelated_request() -> None:
                 data={"request_cleanup_confirmed": True},
             ))
 
-        async with asyncio.timeout(1):
-            body = asyncio.create_task(coordinator.abort_and_wait("body"))
-            body_op = await sent.get()
-            expression = asyncio.create_task(coordinator.abort_and_wait("expression"))
-            expression_op = await sent.get()
-            assert [op.payload["request_id"] for op in (body_op, expression_op)] == ["body", "expression"]
-            settle(expression_op)
-            await expression
-            assert not body.done()
-            settle(body_op)
-            await body
+        body = asyncio.create_task(coordinator.abort_and_wait("body"))
+        body_op = await asyncio.wait_for(sent.get(), timeout=1)
+        expression = asyncio.create_task(coordinator.abort_and_wait("expression"))
+        expression_op = await asyncio.wait_for(sent.get(), timeout=1)
+        assert [op.payload["request_id"] for op in (body_op, expression_op)] == ["body", "expression"]
+        settle(expression_op)
+        await asyncio.wait_for(expression, timeout=1)
+        assert not body.done()
+        settle(body_op)
+        await asyncio.wait_for(body, timeout=1)
 
     asyncio.run(run())
 
@@ -896,7 +893,7 @@ def test_tp_admin_results_are_demultiplexed_by_operation_and_rank() -> None:
         try:
             for op_id in ("expired", "body", "expression"):
                 await fanout.fanout_control(AdminMessage(AdminOperation(op_id, "test")))
-            with pytest.raises(TimeoutError):
+            with pytest.raises(asyncio.TimeoutError):
                 await fanout.collect_admin_results("expired", timeout_s=0)
             body = asyncio.create_task(fanout.collect_admin_results("body", timeout_s=1))
             expression = asyncio.create_task(fanout.collect_admin_results("expression", timeout_s=1))

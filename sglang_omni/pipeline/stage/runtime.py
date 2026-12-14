@@ -918,28 +918,31 @@ class Stage:
         result = await self._run_admin_operation(operation)
         await self.control_plane.send_admin_result(AdminResultMessage(result))
 
+    async def _settle_request_abort(self, request_id: str) -> None:
+        self._record_aborted_request_id(request_id)
+        self._clear_request_state(request_id)
+        await asyncio.wrap_future(self.scheduler.abort_and_wait(request_id))
+        # Clearing active state fences new routing. A route already in progress
+        # may still enqueue a relay transfer.
+        if self._routing_request_id == request_id:
+            await self._routing_finished.wait()
+        await self._comm.wait_for_request_transfers(request_id)
+        receives = [
+            asyncio.shield(tail)
+            for (rid, _), tail in self._receive_lane_tails.items()
+            if rid == request_id
+        ]
+        if receives:
+            await asyncio.gather(*receives)
+        self._comm.cleanup(request_id)
+
     async def _run_admin_operation(self, operation: Any) -> AdminResult:
         try:
             if operation.action == ACTION_ABORT_SETTLEMENT:
-                request_id = operation.payload["request_id"]
-                self._record_aborted_request_id(request_id)
-                self._clear_request_state(request_id)
-                future = self.scheduler.abort_and_wait(request_id)
-                async with asyncio.timeout(operation.timeout_s):
-                    await asyncio.wrap_future(future)
-                    # Clearing active state fences new routing. A route already
-                    # in progress may still enqueue a relay transfer.
-                    if self._routing_request_id == request_id:
-                        await self._routing_finished.wait()
-                    await self._comm.wait_for_request_transfers(request_id)
-                    receives = [
-                        asyncio.shield(tail)
-                        for (rid, _), tail in self._receive_lane_tails.items()
-                        if rid == request_id
-                    ]
-                    if receives:
-                        await asyncio.gather(*receives)
-                    self._comm.cleanup(request_id)
+                await asyncio.wait_for(
+                    self._settle_request_abort(operation.payload["request_id"]),
+                    timeout=operation.timeout_s,
+                )
                 return self._admin_result(
                     operation, success=True, data={"request_cleanup_confirmed": True}
                 )

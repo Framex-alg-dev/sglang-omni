@@ -984,7 +984,7 @@ async def test_event_disconnect_waits_for_real_stage_relay(monkeypatch, event_co
             await settled(reading.wait())
             socket.disconnect()
             assert {await settled(admin.get()), await settled(admin.get())} == {"encode", "decode"}
-            with pytest.raises(TimeoutError):
+            with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(asyncio.shield(socket.task), timeout=0.05)
             await monitor(health, 1, 0, "window_task")
             release_read.set()

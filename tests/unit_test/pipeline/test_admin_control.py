@@ -18,6 +18,8 @@ from sglang_omni.proto import (
     AdminResultMessage,
     parse_message,
 )
+from sglang_omni.proto.admin import ACTION_ABORT_SETTLEMENT
+from sglang_omni.scheduling.simple_scheduler import SimpleScheduler
 from tests.unit_test.fixtures.pipeline_fakes import (
     FakeRelay,
     FakeScheduler,
@@ -474,3 +476,46 @@ def test_stage_admin_dispatches_to_scheduler() -> None:
         assert result_msg.result.data["action"] == "pause_generation"
 
     asyncio.run(_run())
+
+
+def test_abort_settlement_deadline_includes_receives_and_allows_retry() -> None:
+    async def run() -> None:
+        relay = FakeRelay()
+        stage = Stage(
+            name="decode",
+            role="single",
+            get_next=lambda *_: None,
+            gpu_id=None,
+            endpoints={},
+            control_plane=RecordingStageControlPlane(),
+            relay=relay,
+            scheduler=SimpleScheduler(lambda payload: payload),
+        )
+        request_id = "camera"
+        incoming = asyncio.get_running_loop().create_future()
+        stage._receive_lane_tails[(request_id, "encode")] = incoming
+        first = await stage._run_admin_operation(
+            AdminOperation(
+                op_id="first",
+                action=ACTION_ABORT_SETTLEMENT,
+                payload={"request_id": request_id},
+                timeout_s=0.05,
+            )
+        )
+        assert not first.success and first.data.get("request_cleanup_confirmed") is not True
+        assert not incoming.done()
+        assert not relay.cleaned
+
+        incoming.set_result(None)
+        retry = await stage._run_admin_operation(
+            AdminOperation(
+                op_id="retry",
+                action=ACTION_ABORT_SETTLEMENT,
+                payload={"request_id": request_id},
+                timeout_s=1,
+            )
+        )
+        assert retry.success and retry.data["request_cleanup_confirmed"] is True
+        assert relay.cleaned == [request_id]
+
+    asyncio.run(run())
