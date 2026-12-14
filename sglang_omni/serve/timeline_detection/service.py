@@ -84,6 +84,7 @@ def create_timeline_detection_app(
     # their socket goes away.
     models: dict[object, TimelineDetectionModel] = {}
     cleanup_failed_at: float | None = None
+    backend_cancellation_unconfirmed = False
     cleanup_tasks: set[asyncio.Task[None]] = set()
 
     def cleanup_failure_blocks_monitor() -> bool:
@@ -97,9 +98,9 @@ def create_timeline_detection_app(
         supplied = request.headers.get("authorization", "")
         if not hmac.compare_digest(supplied, f"Bearer {token}"):
             raise HTTPException(status_code=404, detail="not found")
-        snapshot = (
-            None if cleanup_failure_blocks_monitor() else _workload_snapshot(models)
-        )
+        snapshot = None
+        if not backend_cancellation_unconfirmed and not cleanup_failure_blocks_monitor():
+            snapshot = _workload_snapshot(models)
         return JSONResponse({
             "ok": True,
             "contract_version": CONTRACT_VERSION,
@@ -142,7 +143,7 @@ def create_timeline_detection_app(
                     cleanup_failed_at = None
 
                 async def cleanup() -> None:
-                    nonlocal cleanup_failed_at
+                    nonlocal cleanup_failed_at, backend_cancellation_unconfirmed
                     try:
                         # Session.close skips models whose start failed. The app
                         # owns every constructed model, including that case.
@@ -154,6 +155,10 @@ def create_timeline_detection_app(
                         cleanup_failed_at = monotonic()
                         raise
                     finally:
+                        # The coordinator can forget a request after best-effort
+                        # abort. Removing the model cannot establish idleness.
+                        if getattr(model, "cancellation_unconfirmed", False) is True:
+                            backend_cancellation_unconfirmed = True
                         models.pop(model_key, None)
 
                 close_task = asyncio.create_task(cleanup())

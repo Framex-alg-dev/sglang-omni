@@ -776,6 +776,45 @@ def test_coordinator_stream_stage_failure_cancels_future() -> None:
     asyncio.run(_run())
 
 
+def test_cancelled_submit_releases_future_before_confirmed_abort(monkeypatch) -> None:
+    async def run() -> None:
+        coordinator = Coordinator("inproc://complete", "inproc://abort", entry_stage="encode")
+        coordinator.register_stage("encode", "inproc://encode")
+        control_plane = RecordingCoordinatorControlPlane()
+        coordinator.control_plane = control_plane
+        entered = asyncio.Event()
+
+        async def submit(*args):
+            entered.set()
+            await asyncio.Future()
+
+        async def send_admin(stage, endpoint, message):
+            operation = message.operation
+            coordinator._handle_admin_result(AdminResult(
+                op_id=operation.op_id, stage=stage, action=operation.action,
+                success=True, data={"request_cleanup_confirmed": True},
+            ))
+
+        monkeypatch.setattr(control_plane, "submit_to_stage", submit)
+        monkeypatch.setattr(control_plane, "send_admin", send_admin)
+        await coordinator.start()
+        request = asyncio.create_task(coordinator.submit("camera", {"text": "test"}))
+        async with asyncio.timeout(1):
+            await entered.wait()
+            future = coordinator._completion_futures["camera"]
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+            assert future.cancelled()
+            assert "camera" not in coordinator._completion_futures
+            assert coordinator.get_request_info("camera") is not None
+            await coordinator.abort_and_wait("camera")
+            assert coordinator.get_request_info("camera") is None
+        await coordinator.stop()
+
+    asyncio.run(run())
+
+
 def test_confirmed_abort_waits_for_all_stages_and_deduplicates_waiters() -> None:
     async def run() -> None:
         coordinator = Coordinator("inproc://complete", "inproc://abort", entry_stage="encode")
