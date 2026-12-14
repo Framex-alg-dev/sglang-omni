@@ -332,3 +332,44 @@ def test_cancel_receipt_waits_for_device_batch(abort_during_host_compute: bool) 
         scheduler.stop()
         thread.join(timeout=2)
     assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("device_done_at_abort", [True, False])
+def test_cancel_receipt_does_not_wait_for_unrelated_host_compute(
+    device_done_at_abort: bool,
+) -> None:
+    next_started = threading.Event()
+    release_next = threading.Event()
+    target_device_done = threading.Event()
+
+    class Completion:
+        def query(self) -> bool:
+            return target_device_done.is_set()
+
+    def compute(payload: str) -> str:
+        if payload == "unrelated":
+            next_started.set()
+            assert release_next.wait(timeout=5)
+        return payload
+
+    scheduler = SimpleScheduler(compute, record_device_completion=Completion)
+    scheduler.inbox.put(IncomingMessage("target", "new_request", "target"))
+    scheduler.inbox.put(IncomingMessage("unrelated", "new_request", "unrelated"))
+    thread = threading.Thread(target=scheduler.start, daemon=True)
+    thread.start()
+    try:
+        assert next_started.wait(timeout=1)
+        if device_done_at_abort:
+            target_device_done.set()
+        receipt = scheduler.abort_and_wait("target")
+        if not device_done_at_abort:
+            assert not receipt.done()
+            target_device_done.set()
+        receipt.result(timeout=1)
+        assert not release_next.is_set()
+    finally:
+        target_device_done.set()
+        release_next.set()
+        scheduler.stop()
+        thread.join(timeout=2)
+    assert not thread.is_alive()
