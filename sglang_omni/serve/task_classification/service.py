@@ -6,6 +6,8 @@ import asyncio
 import hmac
 import logging
 import time
+from contextlib import nullcontext
+from functools import partial
 from typing import Any
 
 import msgpack
@@ -23,6 +25,7 @@ from sglang_omni.serve.request_log_context import (
     payload_request_log_context,
     websocket_request_log,
 )
+from sglang_omni.serve.runtime_monitor import ClassificationWorkload, DecisionWorkload
 from sglang_omni.serve.streaming_request import (
     receive_streamed_request,
     run_until_websocket_disconnect,
@@ -48,6 +51,7 @@ def create_task_classification_app(
     *,
     token: str,
     max_body_bytes: int = 128 * 1024 * 1024,
+    decision_workload: DecisionWorkload | None = None,
 ) -> FastAPI:
     if not token:
         raise ValueError("task-classification service token is required")
@@ -59,6 +63,12 @@ def create_task_classification_app(
         version="7",
     )
     install_framex_http_logging(app, service="omni-reply-worker")
+    workload = (
+        decision_workload.classification
+        if decision_workload is not None
+        else ClassificationWorkload()
+    )
+    classify_payload = partial(_classify_payload, workload=workload)
 
     def authenticate(request: Request) -> None:
         if not hmac.compare_digest(
@@ -69,7 +79,7 @@ def create_task_classification_app(
     from sglang_omni.serve.prompt_debug import install_router_debug
 
     install_router_debug(
-        app, pipeline=pipeline, authenticate=authenticate, invoke=_classify_payload
+        app, pipeline=pipeline, authenticate=authenticate, invoke=classify_payload
     )
 
     @app.get("/health")
@@ -83,6 +93,11 @@ def create_task_classification_app(
                 "supported_contract_versions": list(SUPPORTED_CONTRACT_VERSIONS),
                 "router_profiles": list(SUPPORTED_ROUTER_PROFILES),
                 "default_router_profile": DEFAULT_ROUTER_PROFILE,
+                "monitor": (
+                    await decision_workload.monitor()
+                    if decision_workload is not None
+                    else workload.snapshot().to_monitor("classification_request")
+                ),
             }
         )
 
@@ -92,7 +107,7 @@ def create_task_classification_app(
         body = await _read_envelope(request, max_body_bytes=max_body_bytes)
         try:
             context = _classification_log_context(body)
-            payload = await _classify_payload(
+            payload = await classify_payload(
                 pipeline,
                 body,
                 transport="http",
@@ -152,7 +167,7 @@ def create_task_classification_app(
             ):
                 result = await run_until_websocket_disconnect(
                     websocket,
-                    _classify_payload(
+                    classify_payload(
                         pipeline,
                         body,
                         transport="websocket",
@@ -206,6 +221,7 @@ async def _classify_payload(
     *,
     transport: str = "internal",
     context: RequestLogContext | None = None,
+    workload: ClassificationWorkload | None = None,
 ) -> dict[str, Any]:
     context = context or _classification_log_context(body)
     async with model_request_log(
@@ -224,6 +240,7 @@ async def _classify_payload(
             body,
             transport=transport,
             context=context,
+            workload=workload,
         )
 
 
@@ -256,6 +273,7 @@ async def _classify_payload_with_context(
     *,
     transport: str,
     context: RequestLogContext,
+    workload: ClassificationWorkload | None = None,
 ) -> dict[str, Any]:
     classification_request = _request_from_json(body)
     metadata = _timing_metadata(classification_request)
@@ -282,7 +300,8 @@ async def _classify_payload_with_context(
         input_mode="audio" if classification_request.media else "text",
     )
     try:
-        result = await pipeline.classify(classification_request)
+        with workload.track() if workload is not None else nullcontext():
+            result = await pipeline.classify(classification_request)
     except asyncio.CancelledError:
         emit_decision_timing(
             "decision_response_completed",

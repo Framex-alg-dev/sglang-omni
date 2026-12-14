@@ -628,6 +628,7 @@ async def _run_server(
                 token=token,
             )
         elif service_role == "decision-services":
+            from sglang_omni.serve.runtime_monitor import DecisionWorkload
             from sglang_omni.serve.task_classification.client_model import (
                 SglangClientTaskClassificationModel,
             )
@@ -654,6 +655,7 @@ async def _run_server(
                 "SGLANG_OMNI_TASK_BRAIN_MODEL_VERSION",
                 shared_model_version,
             ).strip()
+            decision_workload = DecisionWorkload()
             classifier_app = create_task_classification_app(
                 TaskClassificationPipeline(
                     SglangClientTaskClassificationModel(
@@ -665,6 +667,7 @@ async def _run_server(
                 token=os.environ.get(
                     "SGLANG_OMNI_TASK_CLASSIFICATION_TOKEN", ""
                 ).strip(),
+                decision_workload=decision_workload,
             )
             brain_app = create_task_brain_app(
                 client,
@@ -691,6 +694,7 @@ async def _run_server(
                         )
                     ),
                 ),
+                decision_workload=decision_workload,
             )
             app = create_decision_services_app(
                 classifier_app=classifier_app,
