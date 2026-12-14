@@ -1651,6 +1651,14 @@ def apply_thinker_result(
     if finish_reason is not None:
         thinker_out["finish_reason"] = finish_reason
 
+    req = getattr(result, "req", None)
+    if finish_reason == "stop" and len(output_ids) == 1 and req is not None:
+        eos_id = getattr(getattr(req, "tokenizer", None), "eos_token_id", None)
+        cached = getattr(req, "cached_tokens", 0)
+        # A complete replay normally leaves just the last prompt token to prefill.
+        if output_ids[0] == eos_id and 0 < cached < len(req.origin_input_ids) - 1:
+            thinker_out["partial_kv_eos"] = True
+
     weight_version = getattr(result, "weight_version", None)
     if weight_version is not None:
         thinker_out["weight_version"] = weight_version
