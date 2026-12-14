@@ -28,6 +28,7 @@ from sglang_omni.serve.request_log_context import (
     payload_request_log_context,
     websocket_request_log,
 )
+from sglang_omni.serve.runtime_monitor import DecisionWorkload
 from sglang_omni.utils.framex_service_logs import (
     emit_service_event,
     new_request_id,
@@ -124,12 +125,15 @@ def create_task_brain_app(
     client: CompletionClient,
     *,
     config: TaskBrainServiceConfig,
+    decision_workload: DecisionWorkload | None = None,
 ) -> FastAPI:
     """Expose only the completion contract needed by the D-owned Agent Harness."""
 
     app = FastAPI(title="sglang-omni-task-brain", version="1")
     install_framex_http_logging(app, service="omni-reply-worker")
     admission = _BoundedAdmission(config.max_concurrency, config.max_waiting)
+    if decision_workload is not None:
+        decision_workload.brain_snapshot = admission.snapshot
 
     def authenticate(request: Request) -> None:
         if not hmac.compare_digest(
@@ -140,15 +144,17 @@ def create_task_brain_app(
     @app.get("/health")
     async def health(request: Request) -> JSONResponse:
         authenticate(request)
-        return JSONResponse(
-            {
-                "ok": True,
-                "contract": "task-decision-v1",
-                "model_id": config.model_id,
-                "model_version": config.model_version,
-                "admission": await admission.snapshot(),
-            }
-        )
+        snapshot = await admission.snapshot()
+        payload: dict[str, object] = {
+            "ok": True,
+            "contract": "task-decision-v1",
+            "model_id": config.model_id,
+            "model_version": config.model_version,
+            "admission": snapshot,
+        }
+        if decision_workload is not None:
+            payload["monitor"] = await decision_workload.monitor(snapshot)
+        return JSONResponse(payload)
 
     @app.post("/v1/chat/completions")
     async def complete(request: Request) -> JSONResponse:

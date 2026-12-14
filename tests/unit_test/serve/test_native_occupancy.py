@@ -12,10 +12,21 @@ import httpx
 import msgpack
 import pytest
 
-from sglang_omni.serve.runtime_monitor import WorkloadSnapshot
+from sglang_omni.serve.runtime_monitor import DecisionWorkload, WorkloadSnapshot
+from sglang_omni.serve.task_brain.service import (
+    TaskBrainServiceConfig,
+    create_task_brain_app,
+)
+from sglang_omni.serve.task_classification.client_model import (
+    SglangClientTaskClassificationModel,
+)
 from sglang_omni.serve.task_classification.pipeline import TaskClassificationPipeline
-from sglang_omni.serve.task_classification.service import create_task_classification_app
+from sglang_omni.serve.task_classification.service import (
+    create_decision_services_app,
+    create_task_classification_app,
+)
 from sglang_omni.serve.timeline_detection import client_model as timeline_module
+from sglang_omni.serve.timeline_detection import service as timeline_service
 from sglang_omni.serve.timeline_detection.client_model import (
     SglangClientTimelineDetectionModel,
 )
@@ -23,6 +34,7 @@ from sglang_omni.serve.timeline_detection.contracts import TimelineDiscontinuity
 from sglang_omni.serve.timeline_detection.direct_e50 import DirectE50Profile
 from sglang_omni.serve.timeline_detection.service import create_timeline_detection_app
 from tests.unit_test.serve.task_classification.test_service import _body
+from tests.unit_test.serve.task_classification.test_task_brain_service import _payload
 from tests.unit_test.serve.timeline_detection.test_client_model import (
     feed_first_window,
     frame,
@@ -276,6 +288,12 @@ class SnapshotModel(_Model):
         await super().close()
 
 
+class FailingCloseModel(SnapshotModel):
+    async def close(self):
+        await super().close()
+        raise RuntimeError("close failed")
+
+
 async def timeline_socket(app, session_id="session-1"):
     socket = Socket(app, "/v1/timeline")
     await socket.accepted()
@@ -386,9 +404,183 @@ async def test_timeline_tracks_partial_start_and_cancelled_cleanup(stage):
         assert model.close_calls == 1
 
 
+@pytest.mark.asyncio
+async def test_timeline_cleanup_failure_monitor_recovers_and_resets(monkeypatch):
+    now = 1_000.0
+    monkeypatch.setattr(timeline_service, "monotonic", lambda: now)
+    closing = SnapshotModel(WorkloadSnapshot(1, 0))
+    later = SnapshotModel(WorkloadSnapshot(1, 0))
+    closing.close_release.clear()
+    later.close_release.clear()
+    models = iter([FailingCloseModel(), closing, later, FailingCloseModel()])
+    app = create_timeline_detection_app(
+        lambda _: next(models),
+        token="test-health-token",
+        cleanup_failure_ttl_seconds=10,
+    )
+
+    async def fail_cleanup():
+        socket = await timeline_socket(app)
+        socket.disconnect()
+        with pytest.raises(RuntimeError, match="close failed"):
+            await settled(socket.task)
+
+    async with http(app) as client:
+        await fail_cleanup()
+        assert (await client.get("/health")).json()["monitor"] is None
+        socket = await timeline_socket(app)
+        socket.disconnect()
+        await settled(closing.close_started.wait())
+        now += 11
+        assert (await client.get("/health")).json()["monitor"] is None
+        closing.close_release.set()
+        await settled(socket.task)
+        await monitor(client, 0, 0, "window_task")
+
+        socket = await timeline_socket(app)
+        socket.disconnect()
+        await settled(later.close_started.wait())
+        await monitor(client, 1, 0, "window_task")
+        later.close_release.set()
+        await settled(socket.task)
+        await monitor(client, 0, 0, "window_task")
+
+        await fail_cleanup()
+        assert (await client.get("/health")).json()["monitor"] is None
+        now += 9
+        assert (await client.get("/health")).json()["monitor"] is None
+        now += 2
+        await monitor(client, 0, 0, "window_task")
+
+
+@pytest.mark.asyncio
+async def test_timeline_graceful_close_reports_cleanup_failure_once(monkeypatch):
+    events = []
+
+    def record_event(_service, event, **fields):
+        events.append((event, fields))
+
+    monkeypatch.setattr(timeline_service, "emit_service_event", record_event)
+    model = FailingCloseModel()
+    app = create_timeline_detection_app(lambda _: model, token="test-health-token")
+    socket = await timeline_socket(app)
+    socket.send({"type": "session.close"})
+    assert await settled(socket.outgoing.get()) == {
+        "type": "websocket.close",
+        "code": 1011,
+        "reason": "",
+    }
+    await settled(socket.task)
+    failures = [fields for event, fields in events if event == "ws.request.failed"]
+    assert len(failures) == 1
+    assert failures[0]["phase"] == "session_close"
+    assert failures[0]["reason_code"] == "internal_error"
+    assert failures[0]["error_type"] == "RuntimeError"
+    assert [fields["reason"] for event, fields in events if event == "ws.closed"] == [
+        "internal_error"
+    ]
+    assert model.close_calls == 1
+    async with http(app) as client:
+        assert (await client.get("/health")).json()["monitor"] is None
+
+
 class BlockingCompletion(BlockingRouter):
     async def completion(self, request, **kwargs):
         return SimpleNamespace(text=await self.classify(request))
+
+
+@pytest.mark.asyncio
+async def test_decision_services_health_aggregates_classifier_and_brain_admission():
+    backend = BlockingCompletion()
+    workload = DecisionWorkload()
+    brain_config = TaskBrainServiceConfig(
+        token="brain-secret",
+        model_id="turn-router",
+        model_version="brain-v1",
+        max_concurrency=1,
+    )
+    brain_auth = {"Authorization": f"Bearer {brain_config.token}"}
+    app = create_decision_services_app(
+        classifier_app=create_task_classification_app(
+            TaskClassificationPipeline(
+                SglangClientTaskClassificationModel(
+                    backend, model_id="turn-router", model_version="prompt-v1"
+                )
+            ),
+            token="test-health-token",
+            decision_workload=workload,
+        ),
+        brain_app=create_task_brain_app(
+            backend, config=brain_config, decision_workload=workload
+        ),
+    )
+
+    async with http(app) as client:
+        async def assert_counts(classifying, brain_active, brain_waiting):
+            classifier = await client.get("/classifier/health")
+            brain = await client.get("/brain/health", headers=brain_auth)
+            assert classifier.status_code == brain.status_code == 200
+            body = brain.json()
+            brain_monitor = body.pop("monitor")
+            classifier_monitor = classifier.json()["monitor"]
+            assert type(classifier_monitor.pop("observed_at")) is int
+            assert type(brain_monitor.pop("observed_at")) is int
+            active = classifying + brain_active
+            assert classifier_monitor == brain_monitor == {
+                "schema": "framex.runtime.v1",
+                "workload_kind": "decision_request",
+                "sessions_complete": False,
+                "active": active,
+                "pending": brain_waiting,
+                "state": "busy" if active or brain_waiting else "idle",
+                "active_classification": classifying,
+                "active_brain": brain_active,
+                "pending_brain": brain_waiting,
+            }
+            assert body == {
+                "ok": True,
+                "contract": "task-decision-v1",
+                "model_id": "turn-router",
+                "model_version": "brain-v1",
+                "admission": {"active": brain_active, "waiting": brain_waiting},
+            }
+
+        async def complete():
+            return await client.post(
+                "/brain/v1/chat/completions", headers=brain_auth, json=_payload()
+            )
+
+        async def wait_until_queued():
+            while True:
+                brain = await client.get("/brain/health", headers=brain_auth)
+                if brain.json()["admission"]["waiting"] == 1:
+                    return
+                await asyncio.sleep(0)
+
+        await assert_counts(0, 0, 0)
+        first = asyncio.create_task(complete())
+        first_result = await settled(backend.calls.get())
+        await assert_counts(0, 1, 0)
+
+        second = asyncio.create_task(complete())
+        await settled(wait_until_queued())
+        await assert_counts(0, 1, 1)
+
+        classify = asyncio.create_task(
+            client.post("/classifier/v1/task-classification", content=_body("hello"))
+        )
+        classify_result = await settled(backend.calls.get())
+        await assert_counts(1, 1, 1)
+        classify_result.set_result("0")
+        assert (await settled(classify)).status_code == 200
+
+        first_result.set_result("{}")
+        assert (await settled(first)).status_code == 200
+        second_result = await settled(backend.calls.get())
+        await assert_counts(0, 1, 0)
+        second_result.set_result("{}")
+        assert (await settled(second)).status_code == 200
+        await assert_counts(0, 0, 0)
 
 
 def window_model(client, monkeypatch):
@@ -613,10 +805,6 @@ async def test_repeated_handler_cancellation_keeps_closing_model_visible():
 
 @pytest.mark.asyncio
 async def test_router_debug_classification_uses_same_counter():
-    from sglang_omni.serve.task_classification.client_model import (
-        SglangClientTaskClassificationModel,
-    )
-
     backend = BlockingCompletion()
     pipeline = TaskClassificationPipeline(
         SglangClientTaskClassificationModel(

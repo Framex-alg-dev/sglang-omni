@@ -9,9 +9,14 @@ start a job, consume a result or extend a session.
 | --- | --- | --- | --- |
 | Gateway | `gateway_request` | Unfinished stage and speech tasks across all sockets, including speculation | 0 |
 | Event | `window_task` | Windows from dequeue through output publication or cleanup | Windows in the model queues |
-| Router | `classification_request` | Calls to classify via HTTP, WS or prompt debugging | 0 |
+| Standalone Router | `classification_request` | Calls to classify via HTTP, WS or prompt debugging | 0 |
+| Decision services | `decision_request` | Classifier calls and admitted Brain requests | Brain requests waiting for admission |
 
-The gateway and router have no separate local admission queue. Waiting for
+In the decision-services deployment, `/classifier/health` and `/brain/health`
+read the same process-level counters. `active_classification` and
+`active_brain` sum to `active`, and `pending_brain` equals `pending`.
+
+The gateway and classifier have no separate local admission queue. Waiting for
 an upstream result counts as active. Gateway `active_stages` and
 `active_speech` sum to `active`. `connections` counts accepted WebSockets
 separately. A reservation, health probe or idle connection creates no task.
@@ -20,9 +25,12 @@ A closing socket can have work in cancellation cleanup.
 
 For schema `framex.runtime.v1`, `observed_at` and `last_finished_at` are Unix
 milliseconds. Any active or pending work gives `busy`. Otherwise prefix warmup
-gives `loading`, and a complete zero count gives `idle`. If an event model
-cannot provide a snapshot or cleanup fails, `monitor` is null. Missing, stale
-or contradictory observations cannot establish idleness.
+gives `loading`, and a complete zero count gives `idle`. The Event monitor is
+null when a model cannot provide a snapshot or for 300 seconds after a cleanup
+failure by default. Each failure restarts the interval. After it expires,
+snapshots resume once outstanding cleanups finish and all remaining models can
+provide counts. Missing, stale or contradictory observations cannot establish
+idleness.
 
 Counters cover one application process. Use one process per monitored endpoint
 or aggregate all worker snapshots before reporting totals. Counts across

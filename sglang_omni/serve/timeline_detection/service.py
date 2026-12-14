@@ -9,6 +9,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from time import monotonic
 from typing import Any
 
 from framex_event_policy.windows import DetectionWindow
@@ -69,25 +70,36 @@ def create_timeline_detection_app(
     max_chunk_bytes: int = 8 * 1024 * 1024,
     max_pending_chunks: int = 64,
     max_pending_bytes: int = 128 * 1024 * 1024,
+    cleanup_failure_ttl_seconds: float = 300,
 ) -> FastAPI:
     if not token:
         raise ValueError("timeline-detection service token is required")
     if min(max_chunk_bytes, max_pending_chunks, max_pending_bytes) <= 0:
         raise ValueError("timeline service queue limits must be positive")
+    if not 0 < cleanup_failure_ttl_seconds < float("inf"):
+        raise ValueError("timeline cleanup failure TTL must be positive and finite")
     app = FastAPI(title="sglang-omni-timeline-detection", version="1")
     install_framex_http_logging(app, service="omni-event-worker")
     # Strong references include starting models and models still closing after
-    # their socket goes away. None marks an unconfirmed/failed cleanup.
-    models: dict[object, TimelineDetectionModel | None] = {}
-    cleanup_failed = object()
+    # their socket goes away.
+    models: dict[object, TimelineDetectionModel] = {}
+    cleanup_failed_at: float | None = None
     cleanup_tasks: set[asyncio.Task[None]] = set()
+
+    def cleanup_failure_blocks_monitor() -> bool:
+        return cleanup_failed_at is not None and (
+            monotonic() - cleanup_failed_at < cleanup_failure_ttl_seconds
+            or any(not task.done() for task in cleanup_tasks)
+        )
 
     @app.get("/health")
     async def health(request: Request) -> JSONResponse:
         supplied = request.headers.get("authorization", "")
         if not hmac.compare_digest(supplied, f"Bearer {token}"):
             raise HTTPException(status_code=404, detail="not found")
-        snapshot = _workload_snapshot(models)
+        snapshot = (
+            None if cleanup_failure_blocks_monitor() else _workload_snapshot(models)
+        )
         return JSONResponse({
             "ok": True,
             "contract_version": CONTRACT_VERSION,
@@ -110,6 +122,7 @@ def create_timeline_detection_app(
         model_key = object()
         started = False
         close_task: asyncio.Task[None] | None = None
+        reported_error: Exception | None = None
         worker: asyncio.Task[None] | None = None
         observation_worker: asyncio.Task[None] | None = None
         diagnostic_worker: asyncio.Task[None] | None = None
@@ -120,11 +133,16 @@ def create_timeline_detection_app(
         pending_bytes = 0
 
         async def close_model() -> None:
-            nonlocal close_task
+            nonlocal close_task, cleanup_failed_at
             if model is None:
                 return
             if close_task is None:
+                # A later cleanup does not reopen an expired failure interval.
+                if not cleanup_failure_blocks_monitor():
+                    cleanup_failed_at = None
+
                 async def cleanup() -> None:
+                    nonlocal cleanup_failed_at
                     try:
                         # Session.close skips models whose start failed. The app
                         # owns every constructed model, including that case.
@@ -133,8 +151,7 @@ def create_timeline_detection_app(
                         else:
                             await model.close()
                     except BaseException:
-                        # A single marker is sufficient even after repeated failures.
-                        models[cleanup_failed] = None
+                        cleanup_failed_at = monotonic()
                         raise
                     finally:
                         models.pop(model_key, None)
@@ -429,6 +446,7 @@ def create_timeline_detection_app(
             close_reason = "server_cancelled"
             raise
         except ValueError as exc:
+            reported_error = exc
             close_reason = "invalid_request"
             if isinstance(exc, _TimelineRequestError):
                 reason_code = exc.reason_code
@@ -459,6 +477,7 @@ def create_timeline_detection_app(
             except (RuntimeError, WebSocketDisconnect):
                 pass
         except Exception as exc:
+            reported_error = exc
             close_reason = "internal_error"
             emit_service_event(
                 "omni-event-worker",
@@ -494,7 +513,13 @@ def create_timeline_detection_app(
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
             finally:
-                await close_model()
+                existing_close_task = close_task
+                try:
+                    await close_model()
+                except Exception as exc:
+                    # The graceful close path already reported this task's failure.
+                    if existing_close_task is None or exc is not reported_error:
+                        raise
             if session is not None:
                 emit_service_event(
                     "omni-event-worker",
@@ -509,7 +534,7 @@ def create_timeline_detection_app(
 
 
 def _workload_snapshot(
-    models: dict[object, TimelineDetectionModel | None],
+    models: dict[object, TimelineDetectionModel],
 ) -> WorkloadSnapshot | None:
     active = pending = 0
     warming = False

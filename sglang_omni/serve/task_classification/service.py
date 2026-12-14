@@ -19,13 +19,13 @@ from starlette.websockets import WebSocketDisconnect
 from sglang_omni.profiler.decision_timing import emit_decision_timing
 from sglang_omni.serve.agent_prompt_snapshot import decode_router_prompt_snapshot
 from sglang_omni.serve.http_request_logs import install_framex_http_logging
-from sglang_omni.serve.runtime_monitor import ClassificationWorkload
 from sglang_omni.serve.request_log_context import (
     RequestLogContext,
     model_request_log,
     payload_request_log_context,
     websocket_request_log,
 )
+from sglang_omni.serve.runtime_monitor import ClassificationWorkload, DecisionWorkload
 from sglang_omni.serve.streaming_request import (
     receive_streamed_request,
     run_until_websocket_disconnect,
@@ -51,6 +51,7 @@ def create_task_classification_app(
     *,
     token: str,
     max_body_bytes: int = 128 * 1024 * 1024,
+    decision_workload: DecisionWorkload | None = None,
 ) -> FastAPI:
     if not token:
         raise ValueError("task-classification service token is required")
@@ -62,7 +63,11 @@ def create_task_classification_app(
         version="7",
     )
     install_framex_http_logging(app, service="omni-reply-worker")
-    workload = ClassificationWorkload()
+    workload = (
+        decision_workload.classification
+        if decision_workload is not None
+        else ClassificationWorkload()
+    )
     classify_payload = partial(_classify_payload, workload=workload)
 
     def authenticate(request: Request) -> None:
@@ -88,7 +93,11 @@ def create_task_classification_app(
                 "supported_contract_versions": list(SUPPORTED_CONTRACT_VERSIONS),
                 "router_profiles": list(SUPPORTED_ROUTER_PROFILES),
                 "default_router_profile": DEFAULT_ROUTER_PROFILE,
-                "monitor": workload.snapshot().to_monitor("classification_request"),
+                "monitor": (
+                    await decision_workload.monitor()
+                    if decision_workload is not None
+                    else workload.snapshot().to_monitor("classification_request")
+                ),
             }
         )
 

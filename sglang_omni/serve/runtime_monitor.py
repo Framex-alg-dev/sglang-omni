@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Iterator
@@ -57,6 +58,33 @@ class ClassificationWorkload:
 
     def snapshot(self) -> WorkloadSnapshot:
         return WorkloadSnapshot(active=self._active, pending=0)
+
+
+class DecisionWorkload:
+    """Combine classifier work with the Brain's own admission counts."""
+
+    def __init__(self) -> None:
+        self.classification = ClassificationWorkload()
+        self.brain_snapshot: Callable[[], Awaitable[dict[str, int]]] | None = None
+
+    async def monitor(
+        self, admission: dict[str, int] | None = None
+    ) -> dict[str, object]:
+        if admission is None:
+            if self.brain_snapshot is None:
+                raise RuntimeError("decision workload requires Brain admission")
+            admission = await self.brain_snapshot()
+        classification = self.classification.snapshot().active
+        brain = admission["active"]
+        waiting = admission["waiting"]
+        return {
+            **WorkloadSnapshot(classification + brain, waiting).to_monitor(
+                "decision_request"
+            ),
+            "active_classification": classification,
+            "active_brain": brain,
+            "pending_brain": waiting,
+        }
 
 
 class GatewayWorkload:
