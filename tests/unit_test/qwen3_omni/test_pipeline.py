@@ -125,6 +125,7 @@ def test_qwen_model_runner_injects_segmented_audio_pads() -> None:
     runner._video_token_id = 6
     runner._audio_token_id = 7
     req = SimpleNamespace(
+        origin_input_ids=[1, 1001, 2, 1002],
         omni_model_inputs={
             "audio_embeds": torch.tensor([[1.0, 1.0], [2.0, 2.0]]),
             "audio_pad_values": [1001, 1002],
@@ -133,7 +134,7 @@ def test_qwen_model_runner_injects_segmented_audio_pads() -> None:
         inflight_middle_chunks=0,
     )
     embeds, _, _ = runner._inject_multimodal_embeds(
-        SimpleNamespace(input_ids=torch.tensor([1, 1001, 2, 1002]), extend_seq_lens_cpu=[4]),
+        SimpleNamespace(input_ids=torch.tensor([1, 1001, 2, 1002]), extend_seq_lens_cpu=[4], extend_prefix_lens_cpu=[0]),
         SimpleNamespace(reqs=[req]),
     )
     assert embeds.tolist() == [[0.0, 0.0], [1.0, 1.0], [0.0, 0.0], [2.0, 2.0]]

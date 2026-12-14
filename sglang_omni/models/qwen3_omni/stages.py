@@ -171,6 +171,7 @@ def _run_single_encoder_payload(
     stage_name: str,
     model: Any,
     cache: StageOutputCache | None = None,
+    reuse_audio_prefix: bool = True,
 ) -> StagePayload:
     started = time.perf_counter()
     model_ms = 0.0
@@ -191,7 +192,7 @@ def _run_single_encoder_payload(
             with torch.no_grad():
                 incremental = (
                     _encode_audio_suffix_from_cache(request, model=model, cache=cache)
-                    if stage_name == AUDIO_STAGE
+                    if stage_name == AUDIO_STAGE and reuse_audio_prefix
                     else None
                 )
                 result = (
@@ -818,6 +819,7 @@ def _batch_audio_encoder_payloads(
     *,
     model: Any,
     cache: StageOutputCache | None = None,
+    reuse_audio_prefix: bool = True,
 ) -> list[StagePayload]:
     results: list[StagePayload | None] = [None] * len(payloads)
     active: list[tuple[int, StagePayload, Any, Any]] = []
@@ -833,6 +835,7 @@ def _batch_audio_encoder_payloads(
                 stage_name=AUDIO_STAGE,
                 model=model,
                 cache=cache,
+                reuse_audio_prefix=reuse_audio_prefix,
             )
             continue
 
@@ -871,6 +874,7 @@ def _batch_audio_encoder_payloads(
                 stage_name=AUDIO_STAGE,
                 model=model,
                 cache=cache,
+                reuse_audio_prefix=reuse_audio_prefix,
             )
             continue
 
@@ -1165,9 +1169,11 @@ def create_audio_encoder_executor(
     device: str = "cuda",
     dtype: str | None = None,
     max_batch_wait_ms: int = 50,
+    reuse_audio_prefix: bool = True,
 ):
     from sglang_omni.scheduling.simple_scheduler import SimpleScheduler
 
+    logger.info("Audio encoder prefix reuse enabled=%s", reuse_audio_prefix)
     model = Qwen3OmniAudioEncoder(model_path=model_path, device=device, dtype=dtype)
     cache = StageOutputCache(
         max_size=QWEN3_ENCODER_CACHE_MAX_ENTRIES,
@@ -1192,6 +1198,7 @@ def create_audio_encoder_executor(
                 stage_name=AUDIO_STAGE,
                 model=model,
                 cache=cache,
+                reuse_audio_prefix=reuse_audio_prefix,
             )
         finally:
             _emit_event(
@@ -1221,6 +1228,7 @@ def create_audio_encoder_executor(
                 payloads,
                 model=model,
                 cache=cache,
+                reuse_audio_prefix=reuse_audio_prefix,
             )
         finally:
             for p in payloads:

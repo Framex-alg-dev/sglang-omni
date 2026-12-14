@@ -317,7 +317,7 @@ class Qwen3OmniPreprocessor:
         )
         feature_extractor = getattr(self.processor, "feature_extractor", None)
         if self._cpu_audio_cache_enabled and feature_extractor is not None:
-            self._cached_audio_features = CachedAudioFeatureExtractor(feature_extractor)
+            self._cached_audio_features = CachedAudioFeatureExtractor(feature_extractor, ttl_seconds=120)
             self.processor.feature_extractor = self._cached_audio_features
         self.tokenizer = self.processor.tokenizer
         ensure_chat_template(
@@ -337,7 +337,7 @@ class Qwen3OmniPreprocessor:
             max_entries=2048,
             max_bytes=256 << 20,
             per_session_bytes=64 << 20,
-            ttl_seconds=900,
+            ttl_seconds=120,
         )
         self._action_token_blueprints: OrderedDict[
             tuple[str, str], tuple[str, torch.Tensor]
@@ -998,15 +998,18 @@ class Qwen3OmniPreprocessor:
 
             # Compute cache keys BEFORE conversion (paths are cheap to hash)
             image_cache_key = compute_image_cache_key(raw_images)
-            audio_keys = compute_audio_prefix_and_item_cache_keys(raw_audios)
-            raw_audio_prefix_cache_keys, raw_audio_item_cache_keys = (
-                audio_keys if audio_keys is not None else (None, None)
-            )
-            raw_audio_cache_key = (
-                raw_audio_prefix_cache_keys[-1]
-                if raw_audio_prefix_cache_keys
-                else compute_audio_cache_key(raw_audios)
-            )
+            raw_audio_cache_key = compute_audio_cache_key(raw_audios)
+            # Only immutable, inline recordings in a named session are reusable.
+            raw_audio_item_cache_keys = raw_audio_prefix_cache_keys = None
+            if (self._cpu_audio_cache_enabled and payload.request.metadata.get("session_instance_id")
+                    and not isinstance(raw_videos, torch.Tensor) and (raw_videos is None or (isinstance(raw_videos, list) and not raw_videos)) and isinstance(raw_audios, list) and raw_audios
+                    and all(isinstance(a, str) and a.startswith("data:audio/") for a in raw_audios)):
+                prefix_keys = compute_audio_prefix_and_item_cache_keys(raw_audios)
+                if prefix_keys is not None:
+                    raw_audio_prefix_cache_keys = prefix_keys[0]
+                    raw_audio_cache_key = raw_audio_prefix_cache_keys[-1]
+                import hashlib
+                raw_audio_item_cache_keys = [hashlib.sha256(a.encode()).hexdigest() for a in raw_audios]
             video_cache_key = compute_video_cache_key(raw_videos)
             action_context_key = self._action_context_cache_key(payload)
             cached_context = self._get_action_context_cache(

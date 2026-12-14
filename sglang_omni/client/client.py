@@ -12,7 +12,7 @@ import time
 import traceback
 import uuid
 from contextlib import aclosing, asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, AsyncIterator, Callable
 
 import numpy as np
@@ -292,6 +292,30 @@ def _write_action_debug_record(record: dict[str, Any]) -> None:
         enqueue_jsonl(_ACTION_DEBUG_LOG_FILE, record)
 
 
+@dataclass
+class _ReplyAttempt:
+    active_id: str
+    cancelled: bool = False
+
+
+def _partial_kv_eos(result: Any) -> bool:
+    return isinstance(result, dict) and result.get("partial_kv_eos") is True and not result.get("text")
+
+
+def _can_retry_reply(request: OmniRequest) -> bool:
+    meta, params = request.metadata, request.params
+    return (
+        meta.get("runtime_workload_class") == "committed_reply"
+        and bool(meta.get("session_instance_id"))
+        and meta.get("output_modalities") == ["text"]
+        and params.get("max_new_tokens", 2048) > 1
+        and not any(params.get(key) for key in (
+            "stop", "stop_token_ids", "ignore_eos", "regex", "json_schema",
+            "stage_sampling", "stage_params", "action_scoring",
+        ))
+    )
+
+
 class Client:
     """Internal client used by API adapters."""
 
@@ -301,6 +325,7 @@ class Client:
         result_builder: Callable[[str, Any], GenerateChunk] | None = None,
         stream_builder: Callable[[str, StreamMessage], GenerateChunk] | None = None,
     ) -> None:
+        self._reply_attempts: dict[str, _ReplyAttempt] = {}
         self._coordinator = coordinator
         self._result_builder = result_builder or self._default_result_builder
         self._stream_builder = stream_builder or self._default_stream_builder
@@ -1300,18 +1325,41 @@ class Client:
     ) -> AsyncIterator[GenerateChunk]:
         req_id = request_id or str(uuid.uuid4())
         omni_request = self._build_omni_request(request)
-        if request.stream:
-            coordinator_stream = self._coordinator.stream(req_id, omni_request)
-            async with aclosing(coordinator_stream):
-                async for msg in coordinator_stream:
-                    if isinstance(msg, StreamMessage):
-                        yield self._stream_builder(req_id, msg)
+        if req_id in self._reply_attempts:
+            raise ValueError(f"Request {req_id} already exists")
+        attempt = None
+        if _can_retry_reply(omni_request):
+            attempt = self._reply_attempts[req_id] = _ReplyAttempt(req_id)
+        try:
+            active_id = req_id
+            while True:
+                retry = False
+                if request.stream:
+                    emitted = False
+                    async with aclosing(self._coordinator.stream(active_id, omni_request)) as stream:
+                        async for msg in stream:
+                            if isinstance(msg, StreamMessage):
+                                emitted = True
+                                yield self._stream_builder(req_id, msg)
+                            elif attempt and active_id == req_id and not emitted and _partial_kv_eos(msg.result):
+                                retry = True
+                            else:
+                                yield self._result_builder(req_id, msg.result)
+                else:
+                    result = await self._coordinator.submit(active_id, omni_request)
+                    if attempt and active_id == req_id and _partial_kv_eos(result):
+                        retry = True
                     else:
-                        yield self._result_builder(req_id, msg.result)
-            return
-
-        result = await self._coordinator.submit(req_id, omni_request)
-        yield self._result_builder(req_id, result)
+                        yield self._result_builder(req_id, result)
+                if not retry:
+                    return
+                if attempt.cancelled:
+                    raise asyncio.CancelledError()
+                active_id = attempt.active_id = f"{req_id}-retry-{uuid.uuid4().hex}"
+                logger.info("reply_partial_kv_eos_retry request_id=%s attempt_id=%s", req_id, active_id)
+        finally:
+            if attempt is not None:
+                self._reply_attempts.pop(req_id, None)
 
     # ------------------------------------------------------------------
     # High-level: non-streaming completion
@@ -1554,19 +1602,27 @@ class Client:
     # Other operations
     # ------------------------------------------------------------------
 
+    def _abort_target(self, request_id: str) -> str:
+        attempt = self._reply_attempts.get(request_id)
+        if attempt is None:
+            return request_id
+        attempt.cancelled = True
+        return attempt.active_id
+
     async def abort(
         self,
         request_id: str,
         level: AbortLevel = AbortLevel.SOFT,
     ) -> AbortResult:
-        success = await self._coordinator.abort(request_id)
+        success = await self._coordinator.abort(self._abort_target(request_id))
         return AbortResult(success=success, level_applied=level)
 
     async def abort_and_wait(self, request_id: str) -> None:
-        await self._coordinator.abort_and_wait(request_id)
+        await self._coordinator.abort_and_wait(self._abort_target(request_id))
 
     async def get_status(self, request_id: str) -> RequestState | None:
-        info = self._coordinator.get_request_info(request_id)
+        attempt = self._reply_attempts.get(request_id)
+        info = self._coordinator.get_request_info(attempt.active_id if attempt else request_id)
         if info is None:
             return None
         return info.state
