@@ -16,6 +16,7 @@ from PIL import Image
 
 from sglang_omni.client.types import GenerateRequest
 from sglang_omni.serve.model_io import get_model_io_recorder
+from sglang_omni.serve.runtime_monitor import WorkloadSnapshot
 from sglang_omni.serve.request_log_context import (
     RequestLogContext,
     model_request_log,
@@ -217,6 +218,8 @@ class SglangClientTimelineDetectionModel:
         self._outputs: asyncio.Queue[_QueuedOutput] = asyncio.Queue(maxsize=1)
         self.output_log_context: RequestLogContext | None = None
         self._worker: asyncio.Task[None] | None = None
+        self._active_window = False
+        self._warming = False
         self._generation = 0
         self._started = False
         self._closed = False
@@ -229,10 +232,28 @@ class SglangClientTimelineDetectionModel:
         if self._started:
             return
         self._started = True
-        await self._prewarm_direct_e50_prefix()
+        self._warming = True
+        try:
+            await self._prewarm_direct_e50_prefix()
+        finally:
+            self._warming = False
         self._worker = asyncio.create_task(
             self._run_inference(),
             name=f"timeline-inference-{request.session_id}",
+        )
+
+    def workload_snapshot(self) -> WorkloadSnapshot:
+        """Read on the owning event loop without consuming or renewing work.
+
+        Active spans dequeue through output publication (including retries,
+        shared-backend waiting and cancellation cleanup), across generations.
+        Prefill is initialization, not a window task. Buffered completed outputs
+        and consumers waiting for observations are not unfinished windows.
+        """
+        return WorkloadSnapshot(
+            active=int(self._active_window),
+            pending=self._windows.qsize(),
+            warming=self._warming,
         )
 
     async def _prewarm_direct_e50_prefix(self) -> bool:
@@ -369,11 +390,12 @@ class SglangClientTimelineDetectionModel:
         try:
             while True:
                 work = await self._windows.get()
-                self._log_work(
-                    "inference_started", work,
-                    queue_wait_ms=(time.perf_counter() - work.enqueued_at) * 1000,
-                )
+                self._active_window = True
                 try:
+                    self._log_work(
+                        "inference_started", work,
+                        queue_wait_ms=(time.perf_counter() - work.enqueued_at) * 1000,
+                    )
                     observations = await self._detect(work)
                     if work.generation == self._generation:
                         await self._publish_output(work.generation, observations, self._window_log_context(work))
@@ -392,6 +414,7 @@ class SglangClientTimelineDetectionModel:
                     if work.generation == self._generation:
                         await self._publish_output(work.generation, _ModelFailure(exc), self._window_log_context(work))
                 finally:
+                    self._active_window = False
                     self._windows.task_done()
         except asyncio.CancelledError:
             raise

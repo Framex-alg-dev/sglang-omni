@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from starlette.websockets import WebSocketDisconnect
 
 from sglang_omni.serve.http_request_logs import install_framex_http_logging
+from sglang_omni.serve.runtime_monitor import WorkloadSnapshot
 from .contracts import (
     CONTRACT_VERSION,
     MediaKind,
@@ -75,13 +76,23 @@ def create_timeline_detection_app(
         raise ValueError("timeline service queue limits must be positive")
     app = FastAPI(title="sglang-omni-timeline-detection", version="1")
     install_framex_http_logging(app, service="omni-event-worker")
+    # Strong references include starting models and models still closing after
+    # their socket goes away. None marks an unconfirmed/failed cleanup.
+    models: dict[object, TimelineDetectionModel | None] = {}
+    cleanup_failed = object()
+    cleanup_tasks: set[asyncio.Task[None]] = set()
 
     @app.get("/health")
     async def health(request: Request) -> JSONResponse:
         supplied = request.headers.get("authorization", "")
         if not hmac.compare_digest(supplied, f"Bearer {token}"):
             raise HTTPException(status_code=404, detail="not found")
-        return JSONResponse({"ok": True, "contract_version": CONTRACT_VERSION})
+        snapshot = _workload_snapshot(models)
+        return JSONResponse({
+            "ok": True,
+            "contract_version": CONTRACT_VERSION,
+            "monitor": snapshot.to_monitor("window_task") if snapshot is not None else None,
+        })
 
     @app.websocket("/v1/timeline")
     async def timeline(websocket: WebSocket) -> None:
@@ -95,6 +106,10 @@ def create_timeline_detection_app(
         agent_session_id: str | None = None
         phase = "session_start"
         session: TimelineDetectionSession | None = None
+        model: TimelineDetectionModel | None = None
+        model_key = object()
+        started = False
+        close_task: asyncio.Task[None] | None = None
         worker: asyncio.Task[None] | None = None
         observation_worker: asyncio.Task[None] | None = None
         diagnostic_worker: asyncio.Task[None] | None = None
@@ -103,6 +118,36 @@ def create_timeline_detection_app(
         work_queue: asyncio.Queue[_Work] = asyncio.Queue(max_pending_chunks)
         send_lock = asyncio.Lock()
         pending_bytes = 0
+
+        async def close_model() -> None:
+            nonlocal close_task
+            if model is None:
+                return
+            if close_task is None:
+                async def cleanup() -> None:
+                    try:
+                        # Session.close skips models whose start failed. The app
+                        # owns every constructed model, including that case.
+                        if started and session is not None:
+                            await session.close()
+                        else:
+                            await model.close()
+                    except BaseException:
+                        # A single marker is sufficient even after repeated failures.
+                        models[cleanup_failed] = None
+                        raise
+                    finally:
+                        models.pop(model_key, None)
+
+                close_task = asyncio.create_task(cleanup())
+                cleanup_tasks.add(close_task)
+                close_task.add_done_callback(cleanup_tasks.discard)
+                # Retrieve failures even if a repeated handler cancellation
+                # detaches the waiter; awaiting the task still raises normally.
+                close_task.add_done_callback(
+                    lambda task: task.exception() if not task.cancelled() else None
+                )
+            await asyncio.shield(close_task)
 
         async def send_json(payload: dict[str, Any]) -> None:
             async with send_lock:
@@ -258,8 +303,11 @@ def create_timeline_detection_app(
                 agent_session_id=start.agent_session_id or start.session_id,
                 connection_type="timeline",
             )
-            session = TimelineDetectionSession(start, model_factory(start))
+            model = model_factory(start)
+            models[model_key] = model
+            session = TimelineDetectionSession(start, model)
             await session.start()
+            started = True
             diagnostics = TimelineIngressDiagnostics(start)
             diagnostic_worker = asyncio.create_task(
                 diagnostics.run(lambda: (work_queue.qsize(), pending_bytes)),
@@ -359,8 +407,7 @@ def create_timeline_detection_app(
                         worker.cancel()
                         await asyncio.gather(worker, return_exceptions=True)
                         worker = None
-                    if session is not None:
-                        await session.close()
+                    await close_model()
                     await send_json(
                         {
                             "type": "session.closed",
@@ -431,22 +478,23 @@ def create_timeline_detection_app(
             except (RuntimeError, WebSocketDisconnect):
                 pass
         finally:
-            if diagnostic_worker is not None:
-                diagnostic_worker.cancel()
-                await asyncio.gather(diagnostic_worker, return_exceptions=True)
-            if diagnostics is not None:
-                diagnostics.report(
-                    reason="closed", pending_chunks=work_queue.qsize(),
-                    pending_bytes=pending_bytes,
-                )
-            if observation_worker is not None:
-                observation_worker.cancel()
-                await asyncio.gather(observation_worker, return_exceptions=True)
-            if worker is not None:
-                worker.cancel()
-                await asyncio.gather(worker, return_exceptions=True)
-            if session is not None:
-                await session.close()
+            try:
+                if diagnostic_worker is not None:
+                    diagnostic_worker.cancel()
+                    await asyncio.gather(diagnostic_worker, return_exceptions=True)
+                if diagnostics is not None:
+                    diagnostics.report(
+                        reason="closed", pending_chunks=work_queue.qsize(),
+                        pending_bytes=pending_bytes,
+                    )
+                if observation_worker is not None:
+                    observation_worker.cancel()
+                    await asyncio.gather(observation_worker, return_exceptions=True)
+                if worker is not None:
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
+            finally:
+                await close_model()
             if session is not None:
                 emit_service_event(
                     "omni-event-worker",
@@ -458,6 +506,25 @@ def create_timeline_detection_app(
                 )
 
     return app
+
+
+def _workload_snapshot(
+    models: dict[object, TimelineDetectionModel | None],
+) -> WorkloadSnapshot | None:
+    active = pending = 0
+    warming = False
+    for model in models.values():
+        try:
+            read = getattr(model, "workload_snapshot", None)
+            snapshot = read() if callable(read) else None
+        except Exception:
+            return None
+        if not isinstance(snapshot, WorkloadSnapshot):
+            return None
+        active += snapshot.active
+        pending += snapshot.pending
+        warming = warming or snapshot.warming
+    return WorkloadSnapshot(active, pending, warming)
 
 
 def _start_from_json(raw: dict[str, Any]) -> TimelineSessionStart:

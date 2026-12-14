@@ -194,7 +194,11 @@ def test_health_is_authenticated() -> None:
         response = client.get(
             "/health", headers={"Authorization": "Bearer secret"}
         )
-    assert response.json() == {"ok": True, "contract_version": 3}
+    body = response.json()
+    assert body["ok"] is True
+    assert body["contract_version"] == 3
+    assert body["monitor"]["active"] == body["monitor"]["pending"] == 0
+    assert body["monitor"]["sessions_complete"] is False
 
 
 def test_rejects_obsolete_contract_version() -> None:

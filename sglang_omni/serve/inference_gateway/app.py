@@ -18,6 +18,7 @@ from fastapi import FastAPI, WebSocket
 from starlette.websockets import WebSocketDisconnect
 from websockets.exceptions import ConnectionClosed
 
+from sglang_omni.serve.runtime_monitor import GatewayWorkload
 from sglang_omni.serve.streaming_request import (
     ACTION_RECALL_DECISION_MODE,
     REPLY_FAILURE_LOGGED_CLOSE_REASON,
@@ -176,7 +177,13 @@ def _validate_evidence_role(item: _Media) -> None:
 
 
 class _Session:
-    def __init__(self, websocket: WebSocket, config: InferenceGatewayConfig) -> None:
+    def __init__(
+        self,
+        websocket: WebSocket,
+        config: InferenceGatewayConfig,
+        workload: GatewayWorkload | None = None,
+    ) -> None:
+        self.workload = workload or GatewayWorkload()
         self.websocket = websocket
         self.config = config
         self.session_id = ""
@@ -201,7 +208,6 @@ class _Session:
         self.availability_probes: dict[str, asyncio.Task[None]] = {}
 
     async def run(self) -> None:
-        await self.websocket.accept()
         first = await self._receive_json()
         contract_version = first.get("contract_version")
         if first.get("type") != "session.open" or contract_version != 4:
@@ -489,8 +495,7 @@ class _Session:
             ),
             name=f"inference-gateway:{self.session_id}:{stage}:{request_id}",
         )
-        self.tasks[request_id] = task
-        task.add_done_callback(lambda done, key=request_id: self._task_done(key, done))
+        self._register_task(request_id, task, speech=False)
         await self.send(
             {"type": "stage.accepted", "request_id": request_id, "stage": stage}
         )
@@ -556,8 +561,7 @@ class _Session:
                 f"streaming-speech-speculation:{request_id}"
             ),
         )
-        self.tasks[request_id] = task
-        task.add_done_callback(lambda done, key=request_id: self._task_done(key, done))
+        self._register_task(request_id, task, speech=True)
 
     def _open_adaptive_speculation(
         self,
@@ -585,8 +589,7 @@ class _Session:
                 f"adaptive-speech-speculation:{request_id}"
             ),
         )
-        self.tasks[request_id] = task
-        task.add_done_callback(lambda done, key=request_id: self._task_done(key, done))
+        self._register_task(request_id, task, speech=True)
 
     def _disable_speech_speculation(self, request_id: str, *, reason: str) -> None:
         """Abandon optional speech work without failing the owning reply stage."""
@@ -644,8 +647,7 @@ class _Session:
             self._run_speech(request_id, text, voice, instruction),
             name=f"inference-gateway:{self.session_id}:speech:{request_id}",
         )
-        self.tasks[request_id] = task
-        task.add_done_callback(lambda done, key=request_id: self._task_done(key, done))
+        self._register_task(request_id, task, speech=True)
         await self.send({"type": "speech.accepted", "request_id": request_id})
 
     async def _run_speech(
@@ -849,8 +851,7 @@ class _Session:
             self._run_speculative_speech(state),
             name=f"inference-gateway:{self.session_id}:speech-speculation:{request_id}",
         )
-        self.tasks[request_id] = task
-        task.add_done_callback(lambda done, key=request_id: self._task_done(key, done))
+        self._register_task(request_id, task, speech=True)
 
     async def _run_speculative_speech(self, state: _SpeechSpeculation) -> None:
         assert self.reply_speech is not None
@@ -1313,6 +1314,13 @@ class _Session:
                 )
                 state.next_seq += 1
         state.commit_event.set()
+
+    def _register_task(
+        self, request_id: str, task: asyncio.Task[None], *, speech: bool
+    ) -> None:
+        self.tasks[request_id] = task
+        self.workload.track(task, speech=speech)
+        task.add_done_callback(lambda done: self._task_done(request_id, done))
 
     def _task_done(self, request_id: str, task: asyncio.Task[None]) -> None:
         self.tasks.pop(request_id, None)
@@ -1853,6 +1861,7 @@ class _Session:
 
 def create_inference_gateway_app(config: InferenceGatewayConfig) -> FastAPI:
     app = FastAPI(title="sglang-omni-inference-gateway", version="4")
+    workload = GatewayWorkload()
     install_framex_http_logging(app, service="omni-reply-worker")
     if config.prompt_debug_token:
         from sglang_omni.serve.prompt_debug_proxy import install_prompt_debug_proxy
@@ -1874,12 +1883,14 @@ def create_inference_gateway_app(config: InferenceGatewayConfig) -> FastAPI:
 
     @app.get("/health")
     async def health() -> dict[str, object]:
-        return await ready()
+        return {**await ready(), "monitor": workload.monitor()}
 
     @app.websocket("/v1/inference-session")
     async def inference_session(websocket: WebSocket) -> None:
-        session = _Session(websocket, config)
+        session = _Session(websocket, config, workload)
         cancel_reason = None
+        await websocket.accept()
+        workload.connections += 1
         try:
             await session.run()
             cancel_reason = "session_closed"
@@ -1897,6 +1908,7 @@ def create_inference_gateway_app(config: InferenceGatewayConfig) -> FastAPI:
             except RuntimeError:
                 pass
         finally:
+            workload.connections -= 1
             await session.close(cancel_reason=cancel_reason)
 
     return app
