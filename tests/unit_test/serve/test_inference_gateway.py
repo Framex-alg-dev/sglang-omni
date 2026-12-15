@@ -6,6 +6,8 @@ import hashlib
 import json
 import logging
 from struct import pack
+from sys import getsizeof
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -685,6 +687,26 @@ def test_reply_stage_overwrites_cache_owner_with_gateway_session(monkeypatch) ->
     assert request_start["payload"]["session_instance_id"] == "s1"
 
 
+def _send_reply_history(socket, request_id, refs, uploads, *, messages=(), corrupt=False):
+    header = {
+        "type": "stage.request",
+        "stage": "reply",
+        "request_id": request_id,
+        "payload": {"messages": messages},
+        "reply_history_audio": {
+            "refs": [hashlib.sha256(wav).hexdigest() for wav in refs],
+            "uploads": [[hashlib.sha256(wav).hexdigest(), len(wav)] for wav in uploads],
+        },
+    }
+    if not uploads:
+        socket.send_json(header)
+    else:
+        text = json.dumps(header).encode("utf-8")
+        body = b"".join(uploads)
+        if corrupt:
+            body = body[:-1] + b"!"
+        socket.send_bytes(pack("!I", len(text)) + text + body)
+
 def test_reply_history_references_restore_slots_and_reject_stale_ones(monkeypatch) -> None:
     upstreams = []
 
@@ -705,41 +727,21 @@ def test_reply_history_references_restore_slots_and_reject_stale_ones(monkeypatc
         ]},
     ]
 
-    def send(socket, request_id, refs, uploads, *, corrupt=False):
-        header = {
-            "type": "stage.request",
-            "stage": "reply",
-            "request_id": request_id,
-            "payload": {"messages": messages},
-            "reply_history_audio": {
-                "refs": [hashlib.sha256(wav).hexdigest() for wav in refs],
-                "uploads": [[hashlib.sha256(wav).hexdigest(), len(wav)] for wav in uploads],
-            },
-        }
-        if not uploads:
-            socket.send_json(header)
-        else:
-            text = json.dumps(header).encode("utf-8")
-            body = b"".join(uploads)
-            if corrupt:
-                body = body[:-1] + b"!"
-            socket.send_bytes(pack("!I", len(text)) + text + body)
-
     with client.websocket_connect("/v1/inference-session") as socket:
         socket.send_json({"type": "session.open", "contract_version": 4, "session_id": "history"})
         assert socket.receive_json()["reply_history_audio_bytes"] == 10 * 1024 * 1024
-        send(socket, "first", (first, retained, first), (first, retained))
+        _send_reply_history(socket, "first", (first, retained, first), (first, retained), messages=messages)
         assert socket.receive_json()["type"] == "stage.accepted"
         assert socket.receive_json()["type"] == "stage.completed"
-        send(socket, "invalid", (retained, new, retained), (new,), corrupt=True)
+        _send_reply_history(socket, "invalid", (retained, new, retained), (new,), messages=messages, corrupt=True)
         error = socket.receive_json()
         assert (error["type"], error["code"], error["request_id"]) == (
             "stage.error", "invalid_request", "invalid",
         )
-        send(socket, "second", (retained, new, retained), (new,))
+        _send_reply_history(socket, "second", (retained, new, retained), (new,), messages=messages)
         assert socket.receive_json()["type"] == "stage.accepted"
         assert socket.receive_json()["type"] == "stage.completed"
-        send(socket, "stale", (first,), ())
+        _send_reply_history(socket, "stale", (first,), ())
         assert socket.receive_json() == {"type": "reply.history_audio.miss", "request_id": "stale"}
 
     assert len(upstreams) == 2
@@ -747,6 +749,99 @@ def test_reply_history_references_restore_slots_and_reject_stale_ones(monkeypatc
         assert peer.request_payload["messages"] == messages
         assert [base64.b64decode(uri.split(",", 1)[1]) for uri in peer.request_payload["audios"]] == list(original)
         assert "reply_history_audio" not in peer.request_payload
+
+
+def _open_history_session(socket, session_id):
+    socket.send_json({"type": "session.open", "contract_version": 4, "session_id": session_id})
+    assert socket.receive_json()["type"] == "session.ready"
+
+
+def _assert_history_forwarded(socket):
+    assert socket.receive_json()["type"] == "stage.accepted"
+    assert socket.receive_json()["type"] == "stage.completed"
+
+
+def test_history_audio_budget_evicts_the_least_recent_connection(monkeypatch) -> None:
+    monkeypatch.setattr(gateway_module.websockets, "connect", lambda *_a, **_k: _Upstream())
+    a, b, c = (key * 1_024 for key in (b"a", b"b", b"c"))
+    per_window = getsizeof("data:audio/wav;base64," + base64.b64encode(a).decode("ascii"))
+    config = _config(reply_history_audio_cache_bytes=2 * per_window)
+    with TestClient(create_inference_gateway_app(config)) as client:
+        with (
+            client.websocket_connect("/v1/inference-session") as socket_a,
+            client.websocket_connect("/v1/inference-session") as socket_b,
+            client.websocket_connect("/v1/inference-session") as socket_c,
+        ):
+            for socket, session_id in ((socket_a, "a"), (socket_b, "b"), (socket_c, "c")):
+                _open_history_session(socket, session_id)
+            _send_reply_history(socket_a, "a-warm", (a,), (a,))
+            _assert_history_forwarded(socket_a)
+            _send_reply_history(socket_b, "b-warm", (b,), (b,))
+            _assert_history_forwarded(socket_b)
+            _send_reply_history(socket_a, "a-hit", (a,), ())
+            _assert_history_forwarded(socket_a)
+            _send_reply_history(socket_c, "c-warm", (c,), (c,))
+            _assert_history_forwarded(socket_c)
+
+            stats = client.get("/health/reply-history-audio").json()
+            assert stats == {"limit_bytes": 2 * per_window, "used_bytes": 2 * per_window, "windows": 2, "evictions": 1}
+            _send_reply_history(socket_b, "b-evicted", (b,), ())
+            assert socket_b.receive_json() == {"type": "reply.history_audio.miss", "request_id": "b-evicted"}
+            _send_reply_history(socket_a, "a-still-hot", (a,), ())
+            _assert_history_forwarded(socket_a)
+            _send_reply_history(socket_b, "b-evicted", (b,), (b,))
+            _assert_history_forwarded(socket_b)
+            _send_reply_history(socket_b, "b-hit", (b,), ())
+            _assert_history_forwarded(socket_b)
+        assert client.get("/health/reply-history-audio").json()["used_bytes"] == 0
+        with client.websocket_connect("/v1/inference-session") as socket:
+            _open_history_session(socket, "b")
+            _send_reply_history(socket, "b-reconnected", (b,), ())
+            assert socket.receive_json() == {
+                "type": "reply.history_audio.miss", "request_id": "b-reconnected",
+            }
+            _send_reply_history(socket, "b-reconnected", (b,), (b,))
+            _assert_history_forwarded(socket)
+
+
+def test_history_audio_budget_counts_a_dropped_window_whose_request_is_still_sending(monkeypatch) -> None:
+    sending = Event()
+
+    class HeldUpstream(_Upstream):
+        async def send(self, value):
+            if isinstance(value, str) and json.loads(value).get("request_id") == "held":
+                sending.set()
+                await asyncio.Future()
+            await super().send(value)
+
+    monkeypatch.setattr(gateway_module.websockets, "connect", lambda *_a, **_k: HeldUpstream())
+    a, b = b"a" * 1_024, b"b" * 1_024
+    per_window = getsizeof("data:audio/wav;base64," + base64.b64encode(a).decode("ascii"))
+    with TestClient(create_inference_gateway_app(_config(reply_history_audio_cache_bytes=per_window))) as client:
+        with client.websocket_connect("/v1/inference-session") as socket_b:
+            _open_history_session(socket_b, "candidate")
+            with client.websocket_connect("/v1/inference-session") as socket_a:
+                _open_history_session(socket_a, "held")
+                _send_reply_history(socket_a, "held", (a,), (a,))
+                assert socket_a.receive_json()["type"] == "stage.accepted"
+                assert sending.wait(timeout=3)
+                _send_reply_history(socket_a, "shared-while-sending", (a,), ())
+                _assert_history_forwarded(socket_a)
+                _send_reply_history(socket_a, "drop-window", (), ())
+                _assert_history_forwarded(socket_a)
+                stats = client.get("/health/reply-history-audio").json()
+                assert (stats["windows"], stats["used_bytes"]) == (0, per_window)
+
+                _send_reply_history(socket_b, "cannot-fit", (b,), (b,))
+                failure = socket_b.receive_json()
+                assert (failure["type"], failure["code"], failure["retryable"]) == (
+                    "stage.error", "overloaded", True,
+                )
+                socket_a.send_json({"type": "request.cancel", "request_id": "held"})
+                assert socket_a.receive_json()["type"] == "stage.cancelled"
+            assert client.get("/health/reply-history-audio").json()["used_bytes"] == 0
+            _send_reply_history(socket_b, "can-fit", (b,), (b,))
+            _assert_history_forwarded(socket_b)
 
 
 def test_reply_stage_forwards_exact_model_input_event(monkeypatch) -> None:
