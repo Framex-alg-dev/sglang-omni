@@ -349,6 +349,10 @@ docker run -d --name "$GATEWAY_CONTAINER" --network host --env-file "$GATEWAY_EN
 
 Gateway 的 `/ready` 和 v4 `session.ready` 公布 `classifier`、`brain`、`reply`、`body`、`expression`。旧 `performance` stage 请求会收到该请求的 `stage.error`。同一会话可以继续提交其他阶段。
 
+支持 Reply 历史音频引用的 Gateway 在 `session.ready.reply_history_audio_bytes` 返回正整数的窗口上限。Agent 可在 `stage.request` 附带 `reply_history_audio`。其中 `refs` 按模型音频槽位排列，`uploads` 按二进制 WAV 追加顺序列出每个 SHA-256 和字节数。有新 WAV 时，通过单个 WebSocket 二进制帧发送四字节大端 JSON 长度、UTF-8 请求 JSON 和 WAV；全部命中时用 JSON 文本帧。
+
+Gateway 按连接保留最近一次引用窗口，并在提交 Worker 前按原顺序还原 `payload.audios`。引用窗口缺少原音时返回 `reply.history_audio.miss`，此时尚未提交 Worker，Agent 可以用原来的内联格式重试一次。旧 Gateway 沿用内联格式。该能力只影响 Agent 到 Gateway 的传输。
+
 现有 `uploader` 独立处理 `artifacts/model-io` 的归档，无监听端口。按原角色保留 COS 私有凭据挂载及归档目录。 [COS 部署](../../deploy/MODEL_IO_COS.md) · [CLS 日志接入](../../deploy/cls/README.md)
 
 ### 发布顺序和切流

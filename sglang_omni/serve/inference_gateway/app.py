@@ -23,6 +23,12 @@ from sglang_omni.serve.streaming_request import (
     ACTION_RECALL_DECISION_MODE,
     REPLY_FAILURE_LOGGED_CLOSE_REASON,
 )
+from sglang_omni.serve.inference_gateway.history_audio import (
+    MAX_REPLY_HISTORY_AUDIO_BYTES,
+    ReplyHistoryAudio,
+    ReplyHistoryAudioMissing,
+    receive_gateway_frame,
+)
 from sglang_omni.serve.inference_gateway.speech_synthesis import (
     GatewaySpeechConfig,
     GatewaySpeechError,
@@ -193,6 +199,7 @@ class _Session:
         self.media: dict[str, _Media] = {}
         self.media_refcounts: dict[str, int] = {}
         self.media_bytes = 0
+        self.reply_history_audio = ReplyHistoryAudio()
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self._stage_completed_at: dict[str, float] = {}
         self.send_lock = asyncio.Lock()
@@ -243,6 +250,7 @@ class _Session:
             "session_id": self.session_id,
             "root_session_id": self.root_session_id,
             "agent_session_id": self.agent_session_id,
+            "reply_history_audio_bytes": MAX_REPLY_HISTORY_AUDIO_BYTES,
         }
         ready.update(
             availability_epoch=self.availability_epoch,
@@ -250,7 +258,15 @@ class _Session:
         )
         await self.send(ready)
         while True:
-            message = await self._receive_json()
+            message, history_bytes = await asyncio.wait_for(
+                receive_gateway_frame(self.websocket), timeout=self.config.receive_idle_timeout_seconds
+            )
+            if "reply_history_audio" in message:
+                try:
+                    if not await self._restore_reply_history_audio(message, history_bytes):
+                        continue
+                finally:
+                    del history_bytes
             message_type = message.get("type")
             if message_type == "media.put":
                 await self._put_media(message)
@@ -327,6 +343,26 @@ class _Session:
         if not isinstance(value, dict):
             raise ValueError("gateway message must be an object")
         return value
+
+    async def _restore_reply_history_audio(self, message: dict[str, Any], data: memoryview) -> bool:
+        try:
+            self.reply_history_audio.restore(message, data)
+        except ReplyHistoryAudioMissing:
+            await self.send({
+                "type": "reply.history_audio.miss",
+                "request_id": _string(message, "request_id"),
+            })
+            return False
+        except ValueError as exc:
+            await self.send({
+                "type": "stage.error",
+                "request_id": _string(message, "request_id"),
+                "code": "invalid_request",
+                "detail": str(exc),
+                "retryable": False,
+            })
+            return False
+        return True
 
     async def _put_media(self, message: dict[str, Any]) -> None:
         payload_bytes = _integer(message, "payload_bytes")

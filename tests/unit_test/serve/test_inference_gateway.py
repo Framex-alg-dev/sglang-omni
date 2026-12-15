@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
+from struct import pack
 from types import SimpleNamespace
 
 import pytest
@@ -681,6 +683,70 @@ def test_reply_stage_overwrites_cache_owner_with_gateway_session(monkeypatch) ->
 
     request_start = json.loads(upstreams[0].sent[0])
     assert request_start["payload"]["session_instance_id"] == "s1"
+
+
+def test_reply_history_references_restore_slots_and_reject_stale_ones(monkeypatch) -> None:
+    upstreams = []
+
+    def connect(*_args, **_kwargs):
+        peer = _Upstream()
+        upstreams.append(peer)
+        return peer
+
+    monkeypatch.setattr(gateway_module.websockets, "connect", connect)
+    client = TestClient(create_inference_gateway_app(_config()))
+    first, retained, new = b"first-wave", b"retained-wave", b"new-wave"
+    messages = [
+        {"role": "user", "content": [{"type": "audio"}]},
+        {"role": "assistant", "content": [{"type": "audio"}]},
+        {"role": "user", "content": [
+            {"type": "text", "text": "<scene_interrupt>user sighed</scene_interrupt>"},
+            {"type": "audio"},
+        ]},
+    ]
+
+    def send(socket, request_id, refs, uploads, *, corrupt=False):
+        header = {
+            "type": "stage.request",
+            "stage": "reply",
+            "request_id": request_id,
+            "payload": {"messages": messages},
+            "reply_history_audio": {
+                "refs": [hashlib.sha256(wav).hexdigest() for wav in refs],
+                "uploads": [[hashlib.sha256(wav).hexdigest(), len(wav)] for wav in uploads],
+            },
+        }
+        if not uploads:
+            socket.send_json(header)
+        else:
+            text = json.dumps(header).encode("utf-8")
+            body = b"".join(uploads)
+            if corrupt:
+                body = body[:-1] + b"!"
+            socket.send_bytes(pack("!I", len(text)) + text + body)
+
+    with client.websocket_connect("/v1/inference-session") as socket:
+        socket.send_json({"type": "session.open", "contract_version": 4, "session_id": "history"})
+        assert socket.receive_json()["reply_history_audio_bytes"] == 10 * 1024 * 1024
+        send(socket, "first", (first, retained, first), (first, retained))
+        assert socket.receive_json()["type"] == "stage.accepted"
+        assert socket.receive_json()["type"] == "stage.completed"
+        send(socket, "invalid", (retained, new, retained), (new,), corrupt=True)
+        error = socket.receive_json()
+        assert (error["type"], error["code"], error["request_id"]) == (
+            "stage.error", "invalid_request", "invalid",
+        )
+        send(socket, "second", (retained, new, retained), (new,))
+        assert socket.receive_json()["type"] == "stage.accepted"
+        assert socket.receive_json()["type"] == "stage.completed"
+        send(socket, "stale", (first,), ())
+        assert socket.receive_json() == {"type": "reply.history_audio.miss", "request_id": "stale"}
+
+    assert len(upstreams) == 2
+    for peer, original in zip(upstreams, [(first, retained, first), (retained, new, retained)]):
+        assert peer.request_payload["messages"] == messages
+        assert [base64.b64decode(uri.split(",", 1)[1]) for uri in peer.request_payload["audios"]] == list(original)
+        assert "reply_history_audio" not in peer.request_payload
 
 
 def test_reply_stage_forwards_exact_model_input_event(monkeypatch) -> None:
