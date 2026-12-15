@@ -21,6 +21,7 @@ exec docker run -d --pull never --name "$container_name" \
   -v "$model_dir:/model:ro" -v "$deploy_dir/audio-reply.yaml:/state/reply.yaml:ro" \
   -v "$repo_dir:/runtime:ro" -v "$deps_dir:/deps:ro" \
   -v "$state_dir/cache:/cache" -v "$state_dir/logs:/var/log/framex" \
+  -e "OMNI_DEV_VOICE_RULES=${OMNI_DEV_VOICE_RULES:-0}" \
   -e HOME=/cache -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \
   -e FLASHINFER_DISABLE_VERSION_CHECK=1 -e XDG_CACHE_HOME=/cache \
   -e TRITON_CACHE_DIR=/cache/triton -e TORCHINDUCTOR_CACHE_DIR=/cache/torchinductor \

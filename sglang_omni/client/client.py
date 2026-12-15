@@ -316,6 +316,56 @@ def _can_retry_reply(request: OmniRequest) -> bool:
     )
 
 
+
+def _voice_rule(request: OmniRequest, *, retry: bool = False, allow_parts: bool = False) -> OmniRequest:
+    """Apply a hint to the current recording only. Do not mutate replay history."""
+    if os.getenv("OMNI_DEV_VOICE_RULES") != "1" or not _can_retry_reply(request):
+        return request
+    inputs = request.inputs
+    if not isinstance(inputs, dict) or not inputs.get("audios") or inputs.get("videos") or inputs.get("images"):
+        return request
+    messages = inputs.get("messages")
+    if not messages or messages[-1].get("role") != "user":
+        return request
+    parts = messages[-1].get("content")
+    if not isinstance(parts, list) or not any(isinstance(p, dict) and p.get("type") == "audio" for p in parts):
+        return request
+    locale = request.metadata.get("runtime_prompt_language")
+    if not locale:
+        system = next((m.get("content") for m in messages if m.get("role") == "system"), None)
+        if isinstance(system, list) and (retry or allow_parts):
+            system = " ".join(p["text"] for p in system if isinstance(p, dict)
+                              and p.get("type") == "text" and isinstance(p.get("text"), str))
+        if not isinstance(system, str) or not system.strip():
+            return request
+        if any("一" <= c <= "鿿" for c in system):
+            locale = "zh"
+        elif "english" in system.lower():
+            locale = "en"
+        else:
+            return request
+    if locale in ("zh", "zh-CN"):
+        rule = ("用一句中文回应，规则不明时请向工作人员确认，听不清就请对方重复。" if retry else
+                "简短回答。清单优先列入场必需品和明确说要带的物品，排除闲聊内容。规则不明时请向工作人员确认。")
+    elif locale in ("en", "en-US"):
+        rule = ("Reply in one English sentence. For unknown rules, suggest asking staff. If unclear, ask for clarification." if retry else
+                "Answer briefly in English, usually under 15 words. Include required items first. "
+                "For uncertain rules, ask staff. If unclear, ask for clarification.")
+    else:
+        return request
+    tail = dict(messages[-1], content=[{"type": "text", "text": rule}, *parts])
+    return replace(request, inputs=dict(inputs, messages=[*messages[:-1], tail]))
+
+
+def _empty_reply(result: Any, guarded: bool) -> bool:
+    if not isinstance(result, dict) or result.get("text") or result.get("audio") or result.get("tool_calls"):
+        return False
+    if _partial_kv_eos(result) or result.get("first_token_eos") is True:
+        return True
+    return bool(guarded and isinstance(result, dict) and result.get("finish_reason") == "stop"
+                and not result.get("text") and not result.get("audio") and not result.get("tool_calls"))
+
+
 class Client:
     """Internal client used by API adapters."""
 
@@ -1325,6 +1375,9 @@ class Client:
     ) -> AsyncIterator[GenerateChunk]:
         req_id = request_id or str(uuid.uuid4())
         omni_request = self._build_omni_request(request)
+        original_request = omni_request
+        omni_request = _voice_rule(original_request)
+        guarded = omni_request is not original_request
         if req_id in self._reply_attempts:
             raise ValueError(f"Request {req_id} already exists")
         attempt = None
@@ -1341,13 +1394,13 @@ class Client:
                             if isinstance(msg, StreamMessage):
                                 emitted = True
                                 yield self._stream_builder(req_id, msg)
-                            elif attempt and active_id == req_id and not emitted and _partial_kv_eos(msg.result):
+                            elif attempt and active_id == req_id and not emitted and _empty_reply(msg.result, guarded):
                                 retry = True
                             else:
                                 yield self._result_builder(req_id, msg.result)
                 else:
                     result = await self._coordinator.submit(active_id, omni_request)
-                    if attempt and active_id == req_id and _partial_kv_eos(result):
+                    if attempt and active_id == req_id and _empty_reply(result, guarded):
                         retry = True
                     else:
                         yield self._result_builder(req_id, result)
@@ -1356,7 +1409,13 @@ class Client:
                 if attempt.cancelled:
                     raise asyncio.CancelledError()
                 active_id = attempt.active_id = f"{req_id}-retry-{uuid.uuid4().hex}"
-                logger.info("reply_partial_kv_eos_retry request_id=%s attempt_id=%s", req_id, active_id)
+                retry_request = _voice_rule(original_request, retry=guarded, allow_parts=True)
+                # Keep the session and audio features. Only isolate the retry's decoder KV.
+                omni_request = replace(
+                    retry_request,
+                    metadata={**retry_request.metadata, "_reply_cold_retry": True},
+                )
+                logger.info("reply_empty_retry request_id=%s attempt_id=%s guarded=%s", req_id, active_id, guarded)
         finally:
             if attempt is not None:
                 self._reply_attempts.pop(req_id, None)

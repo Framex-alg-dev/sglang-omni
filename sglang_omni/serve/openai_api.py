@@ -1640,6 +1640,10 @@ def _build_chat_generate_request(req: ChatCompletionRequest) -> GenerateRequest:
         metadata["session_instance_id"] = req.session_instance_id
     if req.runtime_workload_class is not None:
         metadata["runtime_workload_class"] = req.runtime_workload_class
+        if (os.getenv("OMNI_DEV_VOICE_RULES") == "1"
+                and req.runtime_workload_class == "committed_reply"
+                and "runtime_prompt_language" in req.model_fields_set):
+            metadata["runtime_prompt_language"] = req.runtime_prompt_language
     _record_explicit_generation_params(
         metadata,
         _explicit_generation_params(req),

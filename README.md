@@ -26,6 +26,10 @@
 ⭐ <b><a href="https://github.com/sgl-project/sglang-omni/stargazers">Star SGLang-Omni</a> to help more builders discover open infrastructure for multimodal and speech serving!</b>
 </p>
 
+## Reply Dev · 2026-12-15
+
+[007 Dev 音频对话优化与验收](deploy/reply-omni-fp8-audio-context/README.md#reply-dev-20261215) · 首 Token 为 EOS 时隔离 KV 重试、语音提示开关及 320 轮中英文联测。
+
 ## News
 
 - [2026/08] 🚀 SGLang-Omni completed its TTS architecture refactor, consolidating pipeline state, engine construction, reference encoding, capability metadata, and streaming and non-streaming vocoder scheduling into reusable framework components. \[[Roadmap](https://github.com/sgl-project/sglang-omni/issues/985)\] \[[Blog](https://github.com/zhaochenyang20/Awesome-ML-SYS-Tutorial/blob/main/sglang/sglang-omni/tts-refactor.md)\]
