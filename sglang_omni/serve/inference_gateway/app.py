@@ -388,6 +388,13 @@ class _Session:
             lease.release()
 
     async def _put_media(self, message: dict[str, Any]) -> None:
+        # Correlate retries without changing cached media identity or Worker headers.
+        receipt = {}
+        if "upload_seq" in message:
+            seq = _integer(message, "upload_seq")
+            if seq <= 0:
+                raise ValueError("upload_seq must be positive")
+            receipt["upload_seq"] = seq
         payload_bytes = _integer(message, "payload_bytes")
         if payload_bytes <= 0 or payload_bytes > self.config.max_item_bytes:
             raise ValueError("gateway media item exceeds its byte limit")
@@ -423,7 +430,7 @@ class _Session:
                     "gateway media_id was reused with different media identity"
                 )
             await self.send(
-                {"type": "media.ack", **existing.header(), "duplicate": True}
+                {"type": "media.ack", **existing.header(), **receipt, "duplicate": True}
             )
             return
         await self._evict_for(payload_bytes)
@@ -444,7 +451,7 @@ class _Session:
         self.media_refcounts[media_id] = 0
         self.media_bytes += payload_bytes
         await self.send(
-            {"type": "media.ack", **item.header(), "duplicate": False}
+            {"type": "media.ack", **item.header(), **receipt, "duplicate": False}
         )
 
     async def _start_stage(self, message: dict[str, Any], history_bytes: memoryview) -> None:

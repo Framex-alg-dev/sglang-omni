@@ -961,6 +961,25 @@ def test_unknown_media_ref_is_rejected_without_upstream(monkeypatch) -> None:
     assert error["code"] == "unknown_media_ref"
 
 
+def test_media_ack_echoes_each_upload_sequence_without_changing_cached_identity() -> None:
+    client = TestClient(create_inference_gateway_app(_config()))
+    raw = b"jpeg"
+    header = {
+        "media_id": "frame-1", "kind": "image", "encoding": "image/jpeg",
+        "start_ms": 0, "end_ms": 100, "evidence_role": "user_camera",
+        "checksum": "sha256:" + hashlib.sha256(raw).hexdigest(), "payload_bytes": len(raw),
+    }
+    with client.websocket_connect("/v1/inference-session") as socket:
+        socket.send_json({"type": "session.open", "contract_version": 4, "session_id": "s1"})
+        assert socket.receive_json()["type"] == "session.ready"
+        for seq in (1, 2):
+            socket.send_json({"type": "media.put", **header, "upload_seq": seq})
+            socket.send_bytes(raw)
+            assert socket.receive_json() == {
+                "type": "media.ack", **header, "duplicate": seq == 2, "upload_seq": seq,
+            }
+
+
 def test_inactive_media_is_evicted_before_session_limit() -> None:
     client = TestClient(
         create_inference_gateway_app(_config(max_media_items=1))
