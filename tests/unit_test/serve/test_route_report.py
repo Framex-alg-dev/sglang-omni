@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 
+import pytest
 from fastapi.testclient import TestClient
 
 from sglang_omni.serve.inference_gateway.app import (
@@ -60,5 +61,63 @@ def test_only_remote_router_reports_a_decision_dependency():
                 assert "routes" not in status.json()
             else:
                 assert status.json()["routes"]["targets"] == {
-                    "decision": digest("internal:18205") if url.startswith("https") else None
+                    "decision": (
+                        digest("internal:18205") if url.startswith("https") else None
+                    )
                 }
+
+
+def test_bad_gateway_stage_does_not_break_probes_or_other_routes():
+    # A non-UTF-8 byte in an environment variable becomes a surrogate on Unix.
+    stages = {
+        "body": "ws://node\udcff:8080/ws",
+        "expression": "ws://node:8080/ws#frag",
+        "classifier": "ws://user@node:8080/ws",
+        "reply": "ws://node:8080/ws%23frag",
+        "brain": "wss://[::1]/brain",
+    }
+    config = InferenceGatewayConfig(
+        stages={name: UpstreamStage(url) for name, url in stages.items()}
+    )
+    app = create_inference_gateway_app(config)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        for path in ("/ready", "/health"):
+            response = client.get(path)
+            assert response.status_code == 200
+            assert response.json()["routes"]["targets"] == {
+                "body": None,
+                "expression": None,
+                "classifier": None,
+                "reply": digest("node:8080"),
+                "brain": digest("::1:443"),
+            }
+        assert client.get("/live").status_code == 200
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://node\udcff:8080/v1",
+        "http://node:8080/v1\n",
+        "ws://node:8080/v1",
+        "https://node:65536/v1",
+    ],
+    ids=["surrogate", "newline", "non-http", "invalid-port"],
+)
+def test_router_health_survives_invalid_http_targets(url):
+    app = create_task_classification_app(object(), token="test", decision_url=url)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get("/health", headers={"Authorization": "Bearer test"})
+        assert response.status_code == 200
+        assert response.json()["routes"]["targets"] == {"decision": None}
+
+
+@pytest.mark.parametrize("size", [4096, 4097])
+def test_long_queries_do_not_change_the_endpoint_or_leak_into_health(size):
+    url = "http://node:8080/v1?private=".ljust(size, "x")
+    app = create_task_classification_app(object(), token="test", decision_url=url)
+    with TestClient(app) as client:
+        response = client.get("/health", headers={"Authorization": "Bearer test"})
+        assert response.status_code == 200
+        assert response.json()["routes"]["targets"] == {"decision": digest("node:8080")}
+        assert "private" not in response.text
