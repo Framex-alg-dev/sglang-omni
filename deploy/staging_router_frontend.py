@@ -31,6 +31,14 @@ class ExistingDecisionGPU:
     def __init__(self, url: str, token: str) -> None:
         self.url = url
         self.token = token
+        self._client = httpx.AsyncClient(
+            timeout=45,
+            trust_env=False,
+            limits=httpx.Limits(max_keepalive_connections=16, keepalive_expiry=3),
+        )
+
+    async def aclose(self):
+        await self._client.aclose()
 
     async def completion(self, request, *, request_id, audio_format="wav"):
         del audio_format
@@ -69,16 +77,13 @@ class ExistingDecisionGPU:
             headers["X-Root-Session-Id"] = context.root_session_id
         if context.turn_id:
             headers["X-Turn-Id"] = context.turn_id
-        async with httpx.AsyncClient(timeout=45, trust_env=False) as client:
-            result = await client.post(
-                self.url,
-                json=body,
-                headers=headers,
-            )
-            result.raise_for_status()
-            return SimpleNamespace(
-                text=result.json()["choices"][0]["message"]["content"]
-            )
+        # Build a fresh request so pooled connections never carry another
+        # turn's cookies or trace headers. No automatic replay of a POST.
+        result = await self._client.send(
+            httpx.Request("POST", self.url, json=body, headers=headers)
+        )
+        result.raise_for_status()
+        return SimpleNamespace(text=result.json()["choices"][0]["message"]["content"])
 
 
 def main() -> None:
@@ -103,6 +108,7 @@ def main() -> None:
         TaskClassificationPipeline(model),
         token=os.environ["SGLANG_OMNI_TASK_CLASSIFICATION_TOKEN"],
     )
+    app.router.add_event_handler("shutdown", decision_client.aclose)
     uvicorn.run(
         app,
         host=args.host,
