@@ -17,6 +17,7 @@ from starlette.background import BackgroundTask
 from starlette.websockets import WebSocketDisconnect
 
 from sglang_omni.profiler.decision_timing import emit_decision_timing
+from sglang_omni.serve.route_report import route_report
 from sglang_omni.serve.agent_prompt_snapshot import decode_router_prompt_snapshot
 from sglang_omni.serve.http_request_logs import install_framex_http_logging
 from sglang_omni.serve.request_log_context import (
@@ -50,6 +51,7 @@ def create_task_classification_app(
     pipeline: TaskClassificationPipeline,
     *,
     token: str,
+    decision_url: str | None = None,
     max_body_bytes: int = 128 * 1024 * 1024,
     decision_workload: DecisionWorkload | None = None,
 ) -> FastAPI:
@@ -92,6 +94,8 @@ def create_task_classification_app(
                 "contract_version": CONTRACT_VERSION,
                 "supported_contract_versions": list(SUPPORTED_CONTRACT_VERSIONS),
                 "router_profiles": list(SUPPORTED_ROUTER_PROFILES),
+                **({"routes": route_report({"decision": decision_url})}
+                   if decision_url is not None else {}),
                 "default_router_profile": DEFAULT_ROUTER_PROFILE,
                 "monitor": (
                     await decision_workload.monitor()
