@@ -610,7 +610,7 @@ Agent 连接 `WS /v1/inference-session`。首包 `session.open` 带 `contract_ve
 
 | 消息的 `type` | 字段与含义 |
 | --- | --- |
-| `media.put` | JSON 头包含 `media_id`、`kind`、`evidence_role`、`start_ms`、`end_ms`、`encoding`、`payload_bytes` 和 `checksum`。紧接着发二进制帧，等 `media.ack` 再引用 |
+| `media.put` | JSON 头包含 `media_id`、`kind`、`evidence_role`、`start_ms`、`end_ms`、`encoding`、`payload_bytes` 和 `checksum`。紧接着发二进制帧，等 `media.ack` 再引用。可选正整数 `upload_seq` 在连接内逐次递增，重传也使用新序号。Gateway 在每次回执中原样返回该序号，缓存和 Worker 仍使用原媒体标识。旧版 Gateway 无序号时，按该连接的上传顺序逐条匹配回执，包括已取消的上传。 |
 | `stage.request` | 必填 `stage`、会话内唯一 `request_id`、业务对象 `payload`。可选 `media_refs`（字符串数组，默认空）和 `log_context` |
 | `stage.accepted` | 确认接受此阶段及请求 ID，后续多个阶段可以交错返回 |
 | `stage.delta` / `stage.completed` | 使用 `request_id` 关联，业务返回在 `response`。流式文本从增量拼接 |
