@@ -116,3 +116,40 @@ def test_five_column_asset_includes_exact_channel_controls():
         assert controls == ({"_ctrl_a"} if channel == "body" else {"_ctrl_a", "_ctrl_f"})
         for code, row in entries.items():
             assert row.startswith(code + " | ") and len(row.split(" | ")) == 5
+
+
+@pytest.mark.parametrize("channel", ["body", "expression"])
+@pytest.mark.parametrize("roles", [[], ["user_camera", "user_camera"]])
+def test_keyboard_reaction_keeps_text_without_fabricating_audio(channel, roles):
+    req = replace(_request(channel, "user_request", roles), text="比个十")
+    assert r14_audio.selected(req, MODEL, MODEL)
+    parts = r14_audio.user_content(req)
+    assert sum(p["type"] == "image" for p in parts) == len(roles)
+    assert not any(p["type"] == "audio" for p in parts)
+    final = parts[-1]["text"]
+    assert '"typed_text":"比个十"' in final and "user_audio" not in final
+    assert ('"images"' in final) == bool(roles)
+    with pytest.raises(ValueError, match="R14 audio prompt"):
+        r14_audio.selected(replace(req, text=" "), MODEL, MODEL)
+
+
+@pytest.mark.parametrize("channel", ["body", "expression"])
+def test_explicit_action_is_an_execution_target(channel):
+    command = replace(_request(channel, "user_request", []), requested_action="比个十")
+    assert r14_audio.selected(command, MODEL, MODEL)
+    target = r14_audio.user_content(command)[-1]["text"]
+    assert '[USER_REQUESTED_ACTION]\n"比个十"' in target
+    assert "[USER_OBSERVATION]" not in target and "000" not in target
+    assert ("ACTION_CATALOG" if channel == "body" else "EXPRESSION_CATALOG") in target
+    with pytest.raises(ValueError, match="R14 audio prompt"):
+        r14_audio.selected(replace(command, text="conflicting instruction"), MODEL, MODEL)
+
+
+@pytest.mark.parametrize("channel", ["body", "expression"])
+def test_text_only_avatar_window(channel):
+    speech = replace(_request(channel, "speech_window", []), avatar_current_text="好的",
+                     avatar_history_text="我来试试", text="比个十")
+    assert r14_audio.selected(speech, MODEL, MODEL)
+    final = r14_audio.user_content(speech)[-1]["text"]
+    assert "本次目标文本 AVATAR_CURRENT_TEXT" in final and "avatar_speech_audio" not in final
+    assert '"typed_text":"比个十"' in final and "我来试试" in final and "好的" in final

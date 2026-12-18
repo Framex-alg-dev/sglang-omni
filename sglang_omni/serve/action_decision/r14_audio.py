@@ -9,6 +9,7 @@ from pathlib import Path
 from .catalog import ResolvedCatalog
 from .contracts import ActionDecisionRequest, DecisionChannel
 from .prompt_text import quoted_text
+from .requested_action import requested_action_user_section
 from .speech_window import PERSONA_AUDIO_PROFILE
 
 _MODEL = "c666-r14-mia-retblend-50-native-fp8"
@@ -54,15 +55,18 @@ def selected(request: ActionDecisionRequest, model_id: str, model_version: str) 
         (binding.model_id, binding.model_version) != (_MODEL, _MODEL)
         or (model_id, model_version) != (_MODEL, _MODEL)
         or request.runtime_context.get("prompt_profile") != PERSONA_AUDIO_PROFILE
-        or request.requested_action is not None
+        or (request.requested_action is not None and (
+            mode != "user_request" or bool(request.media) or bool(request.text)
+        ))
         or mode not in ("speech_window", "user_request")
         or policy.count("[ACTIVE_CHANNEL]") != 1
         or policy.count("[DECISION_TASK ") != 1
         or f"[ACTIVE_CHANNEL]\n{request.channel.value}\n" not in policy
         or f"[DECISION_TASK {mode}]" not in policy
-        or (mode == "user_request" and "user_audio" not in roles)
+        or (mode == "user_request" and "user_audio" not in roles
+            and not (request.requested_action or request.text or "").strip())
         or (mode == "speech_window" and (
-            "avatar_speech_audio" not in roles
+            ("avatar_speech_audio" not in roles and not (request.avatar_current_text or "").strip())
             or ("user_context_audio" in roles) != ("user_context_audio" in policy)
         ))
     ):
@@ -116,19 +120,40 @@ def user_content(request: ActionDecisionRequest) -> list[dict[str, str]]:
     mode = request.runtime_context["decision_mode"]
     channel = request.channel.value
     lines = ["[TRUSTED_DECISION_CONTEXT]", _json(channel=channel, decision_mode=mode)]
+    if request.requested_action is not None:
+        # An explicit insertion is an execution target, not a chat observation.
+        catalog = "EXPRESSION_CATALOG" if face else "ACTION_CATALOG"
+        lines.extend((
+            requested_action_user_section(request.requested_action),
+            "[FINAL_TASK]",
+            "根据 USER_REQUESTED_ACTION 的原文匹配下一刻明确目标。"
+            f"从 {catalog} 中选择能真正完成该目标的一项；没有匹配项按上述规则处理。只输出所选项的 code。",
+        ))
+        return [{"type": "text", "text": "\n".join(lines)}]
     if mode == "user_request":
-        observation = {"audio": "user_audio：本轮用户原始音频，无ASR副本"}
+        observation = (
+            {"audio": "user_audio：本轮用户原始音频，无ASR副本"}
+            if "user_audio" in roles else {"typed_text": request.text}
+        )
         if "user_camera" in roles:
             observation["images"] = "按时间顺序提供的用户侧画面，不是数字人画面"
         lines.extend(("[USER_OBSERVATION]", _json(**observation)))
     else:
-        if face:
+        if request.avatar_current_text is not None:
+            lines.extend(("[AVATAR_CURRENT_TEXT]", _json(text=request.avatar_current_text)))
+        elif face:
             lines.extend(("[AVATAR_SPEECH_OBSERVATION]",
                           _json(audio="avatar_speech_audio：数字人当前目标语音；前文仅供理解")))
+        if request.avatar_history_text is not None:
+            lines.extend(("[AVATAR_HISTORY_TEXT]", _json(text=request.avatar_history_text)))
         if "user_context_audio" in roles:
             lines.extend(("[ORIGINAL_USER_CONTEXT]", _json(audio="user_context_audio")))
         elif request.text:
             lines.extend(("[ORIGINAL_USER_CONTEXT]", _json(typed_text=request.text)))
-    lines.extend(("[FINAL_TASK]", _FINAL[channel, mode]))
+    task = _FINAL[channel, mode]
+    if mode == "speech_window" and request.avatar_current_text is not None:
+        task = task.replace("本次目标音频 avatar_speech_audio", "本次目标文本 AVATAR_CURRENT_TEXT")
+        task = task.replace("的语义与语气", "的语义")
+    lines.extend(("[FINAL_TASK]", task))
     parts.append({"type": "text", "text": "\n".join(lines)})
     return parts
