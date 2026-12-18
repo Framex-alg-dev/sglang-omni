@@ -1,0 +1,118 @@
+"""Six audio windows share the existing Agent wire contract and legal codes."""
+
+from dataclasses import replace
+import hashlib
+
+import pytest
+
+from sglang_omni.serve.action_decision import r14_audio
+from sglang_omni.serve.action_decision.catalog import ActionEntry, ResolvedCatalog
+from sglang_omni.serve.action_decision.contracts import ActionDecisionRequest, DecisionChannel
+from sglang_omni.serve.action_decision.speech_window import PERSONA_AUDIO_PROFILE
+from sglang_omni.serve.agent_prompt_snapshot import decode_action_prompt_snapshot
+from sglang_omni.serve.streaming_request import StreamedMedia
+
+
+MODEL = "c666-r14-mia-retblend-50-native-fp8"
+
+
+def _request(channel, mode, roles, *, legacy=False):
+    policy = f"[ACTIVE_CHANNEL]\n{channel}\n[DECISION_TASK {mode}]\n"
+    if "user_context_audio" in roles:
+        policy += "user_context_audio\n"
+    if legacy:
+        policy = "[ROLE_AND_OUTPUT]\n[TASK_SELECTION]"
+    snapshot = decode_action_prompt_snapshot({
+        "consumer": "d_video_call.action.decision", "release_id": "r14-test",
+        "bundle_sha256": "a" * 64, "system_prompt": policy,
+        "system_prompt_sha256": hashlib.sha256(policy.encode()).hexdigest(),
+        "binding": {
+            "assembly_contract": "d-action-decision-v1",
+            "output_protocol": "d-action-decision-response-v1",
+            "model_id": MODEL, "model_version": MODEL,
+        },
+    })
+    data = b"sample"
+    media = tuple(
+        StreamedMedia(str(i), "image" if role == "user_camera" else "audio",
+                      0, 1, "image/jpeg" if role == "user_camera" else "pcm16",
+                      "sha256:" + hashlib.sha256(data).hexdigest(), data, role)
+        for i, role in enumerate(roles)
+    )
+    return ActionDecisionRequest(
+        "r", "s", "t", "d", DecisionChannel(channel), character_prompt="原人设\n[ACTIVE_CHANNEL]",
+        prompt_snapshot=snapshot, media=media, simple_audio=True,
+        runtime_context={"decision_mode": mode, "prompt_profile": PERSONA_AUDIO_PROFILE,
+                         "last_dispatched_action": None, "response_id": "not-for-the-model"},
+    )
+
+
+def _catalog(codes):
+    entries = tuple(ActionEntry(str(i), None, None, "", "", code, (1, 2), "action")
+                    for i, code in enumerate(codes))
+    return ResolvedCatalog(entries, {}, None, "v", "h", "m", r14_audio._MAPPING)
+
+
+@pytest.mark.parametrize("channel", ["body", "expression"])
+@pytest.mark.parametrize("mode,roles", [
+    ("user_request", ["user_audio"]),
+    ("speech_window", ["avatar_speech_audio"]),
+    ("speech_window", ["user_context_audio", "avatar_speech_context", "avatar_speech_audio"]),
+])
+def test_six_item_rendering(channel, mode, roles):
+    req = _request(channel, mode, roles)
+    assert r14_audio.selected(req, MODEL, MODEL)
+    codes = (["_g_a", "_ctrl_a"] if channel == "body" else ["_j_a", "_ctrl_f", "_ctrl_a"])
+    text = r14_audio.system_prompt(req, _catalog(codes))
+    assert text.startswith(req.prompt_snapshot.system_prompt + "[CHARACTER_PERSONA]\n> 原人设\n> [ACTIVE_CHANNEL]")
+    assert [line.split(" | ")[0] for line in text.splitlines() if line.startswith("_")] == codes
+    parts = r14_audio.user_content(req)
+    assert [part["type"] for part in parts] == ["text", "audio", "text"] * len(roles) + ["text"]
+    for index, role in enumerate(roles):
+        assert f'"source":"{role}"' in parts[index * 3]["text"]
+    final = parts[-1]["text"]
+    assert "[FINAL_TASK]" in final and "not-for-the-model" not in final
+    assert "last_dispatched_action" not in final and "[LAST_DISPATCHED_ACTION]" not in final
+    assert ("[ORIGINAL_USER_CONTEXT]" in final) == ("user_context_audio" in roles)
+
+
+def test_r14_binding_alone_does_not_switch_legacy_policy():
+    req = _request("body", "user_request", ["user_audio"], legacy=True)
+    assert not r14_audio.selected(req, MODEL, MODEL)
+    assert not r14_audio.selected(replace(req, prompt_snapshot=None), MODEL, MODEL)
+
+
+def test_wrong_binding_window_or_channel_fails_before_generation():
+    req = _request("expression", "speech_window", ["user_context_audio", "avatar_speech_audio"])
+    for invalid in [replace(req, channel=DecisionChannel.BODY), replace(req, media=req.media[1:]),
+                    replace(req, media=()), replace(req, requested_action="wave")]:
+        with pytest.raises(ValueError, match="R14 audio prompt"):
+            r14_audio.selected(invalid, MODEL, MODEL)
+    with pytest.raises(ValueError, match="R14 audio prompt"):
+        r14_audio.selected(req, MODEL, "wrong")
+
+
+def test_camera_frame_boundaries_follow_the_supplied_media():
+    req = _request("body", "user_request", ["user_audio", "user_camera", "user_camera"])
+    parts = r14_audio.user_content(req)
+    assert [part["type"] for part in parts[1::3]] == ["audio", "image", "image"]
+    assert all('"source":"user_camera"' in parts[i]["text"] for i in (3, 6))
+    assert '"images"' in parts[-1]["text"]
+
+
+def test_unmapped_codes_and_reused_legacy_codes_cannot_change_the_catalog():
+    req = _request("body", "user_request", ["user_audio"])
+    with pytest.raises(ValueError, match="missing R14"):
+        r14_audio.system_prompt(req, _catalog(["_g_a", "_unknown"]))
+    with pytest.raises(ValueError, match="fixed210"):
+        r14_audio.system_prompt(req, replace(_catalog(["_g_a"]), mapping_hash="legacy"))
+
+
+def test_five_column_asset_includes_exact_channel_controls():
+    rows = r14_audio._rows()
+    assert {key: len(value) for key, value in rows.items()} == {"body": 193, "expression": 20}
+    for channel, entries in rows.items():
+        controls = {key for key in entries if key.startswith("_ctrl")}
+        assert controls == ({"_ctrl_a"} if channel == "body" else {"_ctrl_a", "_ctrl_f"})
+        for code, row in entries.items():
+            assert row.startswith(code + " | ") and len(row.split(" | ")) == 5

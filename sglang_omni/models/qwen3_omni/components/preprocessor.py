@@ -782,10 +782,16 @@ class Qwen3OmniPreprocessor:
                 spec = payload.request.params.get("action_scoring", {})
                 public_end = self._public_prefix_verifier.boundary(
                     spec.get("static_system_prompt"), input_ids.tolist())
+            family = str(self.model_dir)
+            digest = payload.request.metadata.get("r14_scope_digest")
+            if cache_task == "action_direct" and digest:
+                # Separate releases and channels while allowing session reuse.
+                # The radix tree still verifies the complete system token prefix.
+                family += f":r14:{digest}"
             action_cache_metadata = dict(action_cache_metadata)
             action_cache_metadata.update(
                 public_prefix_token_count=public_end,
-                scope_family=str(self.model_dir),
+                scope_family=family,
                 scope_session=payload.request.metadata.get("session_instance_id") or payload.request_id,
                 scope_request=payload.request_id,
                 scope_has_media=any(not values.get("_skip") for values in encoder_inputs.values()),
