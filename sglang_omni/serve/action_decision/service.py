@@ -41,6 +41,7 @@ from sglang_omni.utils.framex_service_logs import (
     valid_correlation_id,
 )
 
+from . import r14_audio
 from .catalog import ActionCatalogRegistry, ActionEntry, ResolvedCatalog
 from .contracts import ActionDecision, ActionDecisionRequest, DecisionChannel
 from .prompt import build_system_prompt
@@ -553,6 +554,7 @@ class ActionDecisionEngine:
     async def _decide_once(self, request: ActionDecisionRequest) -> ActionDecision:
         started = time.perf_counter()
         catalog = self.registry.resolve(request)
+        use_r14 = r14_audio.selected(request, self.config.model_id, self.config.model_version)
         emit_structured_log(
             "action",
             "action_decision_started",
@@ -620,8 +622,14 @@ class ActionDecisionEngine:
                 reason_code="silent_avatar_audio_safe_body",
             )
 
-        content = user_message_content(request, catalog)
-        system_prompt = build_system_prompt(request, catalog, prompt_snapshot=self._effective_prompt_snapshot(request))
+        if use_r14:
+            system_prompt = r14_audio.system_prompt(request, catalog)
+            content = r14_audio.user_content(request)
+        else:
+            content = user_message_content(request, catalog)
+            system_prompt = build_system_prompt(
+                request, catalog, prompt_snapshot=self._effective_prompt_snapshot(request)
+            )
         snapshot = await asyncio.to_thread(input_snapshot, request, catalog, system_prompt, content)
         input_prepare_ms = (time.perf_counter() - started) * 1000.0
         emit_structured_log("action", "action_recall_model_input", component="action_decision",
@@ -645,6 +653,10 @@ class ActionDecisionEngine:
             "channel": request.channel.value,
             "output_modalities": ["text"],
         }
+        if use_r14:
+            prompt = request.prompt_snapshot
+            scope = [prompt.release_id, prompt.bundle_sha256, request.channel.value]
+            metadata["r14_scope_digest"] = hashlib.sha256(json.dumps(scope).encode()).hexdigest()
         from sglang_omni.utils.turn_media_scope import turn_media_scope
         media_owner = turn_media_scope(
             request.session_id, request.turn_id,
