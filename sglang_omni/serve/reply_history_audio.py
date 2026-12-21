@@ -1,25 +1,27 @@
-"""Restore ordered Reply audio at the Gateway edge from a bounded session window."""
+"""Restore ordered audio inside the Reply worker from a bounded session window."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
-import json
+import os
 import re
+import secrets
 from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass
-from struct import unpack_from
 from sys import getsizeof
 from typing import Any
 
+from fastapi import FastAPI
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-MAX_REPLY_HISTORY_AUDIO_BYTES = 10 * 1024 * 1024
+from .history_audio_wire import MAX_REPLY_HISTORY_AUDIO_BYTES, receive_gateway_frame
+
 DEFAULT_REPLY_HISTORY_CACHE_BYTES = 64 * 1024 * 1024
 _AUDIO_URI_PREFIX = "data:audio/wav;base64,"
 _AUDIO_URI_OVERHEAD = getsizeof(_AUDIO_URI_PREFIX)
-_MAX_FRAME_BYTES = 16 * 1024 * 1024
 _MEDIA_ID = re.compile(r"[a-f0-9]{64}")
 
 
@@ -31,29 +33,6 @@ class ReplyHistoryAudioOverloaded(Exception):
     """The process budget cannot admit this history while other replies hold audio."""
 
 
-async def receive_gateway_frame(websocket: WebSocket) -> tuple[dict[str, Any], memoryview]:
-    """Read a legacy JSON frame or a JSON header followed by WAVs in one binary frame."""
-    frame = await websocket.receive()
-    if frame["type"] == "websocket.disconnect":
-        raise WebSocketDisconnect(frame.get("code", 1000), frame.get("reason", ""))
-    raw = frame.get("bytes")
-    if raw is None:
-        header, data = frame["text"], memoryview(b"")
-    else:
-        if not 4 < len(raw) <= _MAX_FRAME_BYTES:
-            raise ValueError("invalid Reply history audio frame size")
-        offset = 4 + unpack_from("!I", raw)[0]
-        if not 4 < offset < len(raw):
-            raise ValueError("invalid Reply history audio header size")
-        header, data = raw[4:offset], memoryview(raw)[offset:]
-    message = json.loads(header)
-    if not isinstance(message, dict):
-        raise ValueError("gateway message must be an object")
-    if raw is not None and "reply_history_audio" not in message:
-        raise ValueError("binary frame must declare Reply history audio")
-    return message, data
-
-
 @dataclass
 class _Audio:
     wav_bytes: int
@@ -63,21 +42,24 @@ class _Audio:
 
 
 class ReplyHistoryAudioLease:
-    """Hold one reference per waveform until the Worker request has been sent."""
+    """Hold one reference per waveform while a Reply is in flight."""
 
-    def __init__(self, cache: ReplyHistoryAudioCache, audios: tuple[_Audio, ...],
-                 payload: dict[str, Any]) -> None:
+    def __init__(
+        self, cache: ReplyHistoryAudioCache, audios: tuple[_Audio, ...], ordered: list[str],
+    ) -> None:
         self._cache = cache
         self._audios = audios
-        self._payload: dict[str, Any] | None = payload
+        self._ordered = ordered
+
+    def attach(self, payload: dict[str, Any]) -> None:
+        if "audios" in payload:
+            raise ValueError("history audio requires a Reply without inline audio")
+        payload["audios"] = self._ordered
 
     def release(self) -> None:
-        if self._payload is None:
-            return
-        self._payload.pop("audios", None)
-        self._payload = None
         self._cache.release(self._audios)
         self._audios = ()
+        self._ordered = []
 
 
 class ReplyHistoryAudioCache:
@@ -88,10 +70,6 @@ class ReplyHistoryAudioCache:
         self.used_bytes = 0
         self.evictions = 0
         self._windows: OrderedDict[object, dict[str, _Audio]] = OrderedDict()
-
-    @property
-    def max_window_wav_bytes(self) -> int:
-        return max(0, min(MAX_REPLY_HISTORY_AUDIO_BYTES, 3 * ((self.max_bytes - _AUDIO_URI_OVERHEAD) // 4)))
 
     def stats(self) -> dict[str, int]:
         return {
@@ -111,9 +89,9 @@ class ReplyHistoryAudioCache:
         self.release(self._windows.pop(connection, {}).values())
 
     def restore(
-        self, connection: object, spec: Any, payload: dict[str, Any], data: memoryview,
+        self, connection: object, spec: Any, data: memoryview,
     ) -> ReplyHistoryAudioLease:
-        if "audios" in payload or not isinstance(spec, dict):
+        if not isinstance(spec, dict):
             raise ValueError("history audio references require a Reply without inline audio")
         refs, uploads = spec.get("refs"), spec.get("uploads")
         if (
@@ -157,8 +135,7 @@ class ReplyHistoryAudioCache:
         audios = tuple(current.values())
         for audio in audios:
             audio.owners += 1
-        payload["audios"] = [current[ref].uri for ref in refs]
-        return ReplyHistoryAudioLease(self, audios, payload)
+        return ReplyHistoryAudioLease(self, audios, [current[ref].uri for ref in refs])
 
     def _evictions_for(self, connection: object, needed: int,
                        reused: dict[str, _Audio]) -> list[object]:
@@ -178,7 +155,7 @@ class ReplyHistoryAudioCache:
                 deficit -= reclaimed
                 if deficit <= 0:
                     return victims
-        raise ReplyHistoryAudioOverloaded("Gateway Reply history audio budget is exhausted")
+        raise ReplyHistoryAudioOverloaded("Reply history audio budget is exhausted")
 
 
 def _encoded_size(wav_bytes: int) -> int:
@@ -205,3 +182,84 @@ def _read_uploads(uploads: list, data: memoryview, requested: set[str]) -> dict[
     if offset != len(data):
         raise ValueError("Reply history audio frame has trailing bytes")
     return received
+
+
+class ReplyHistoryService:
+    """One session socket owns the window. A single-use key binds each inference."""
+
+    def __init__(self, max_bytes: int) -> None:
+        if max_bytes < 0:
+            raise ValueError("Reply history budget must be nonnegative")
+        self.cache = ReplyHistoryAudioCache(max_bytes)
+        self.pending: dict[str, tuple[ReplyHistoryAudioLease, asyncio.TimerHandle, set[str]]] = {}
+
+    def take(self, key: str) -> ReplyHistoryAudioLease | None:
+        entry = self.pending.pop(key, None)
+        if entry is None:
+            return None
+        lease, timer, keys = entry
+        timer.cancel()
+        keys.discard(key)
+        return lease
+
+    def discard(self, key: str) -> None:
+        lease = self.take(key)
+        if lease is not None:
+            lease.release()
+
+    async def serve(self, websocket: WebSocket) -> None:
+        await websocket.accept()
+        owner = object()
+        keys: set[str] = set()
+        try:
+            while True:
+                message, data = await receive_gateway_frame(websocket)
+                if "release" in message:
+                    key = message["release"]
+                    if isinstance(key, str) and key in keys:
+                        self.discard(key)
+                    continue
+                try:
+                    if len(keys) >= 64:
+                        raise ReplyHistoryAudioOverloaded("too many pending Reply requests")
+                    lease = self.cache.restore(owner, message.get("reply_history_audio"), data)
+                except ReplyHistoryAudioMissing:
+                    await websocket.send_json({"type": "reply.history_audio.miss"})
+                except (ReplyHistoryAudioOverloaded, ValueError) as exc:
+                    overloaded = isinstance(exc, ReplyHistoryAudioOverloaded)
+                    await websocket.send_json({
+                        "type": "stage.error",
+                        "code": "overloaded" if overloaded else "invalid_request",
+                        "detail": str(exc),
+                        "retryable": overloaded,
+                    })
+                else:
+                    key = secrets.token_urlsafe(32)
+                    keys.add(key)
+                    # Bound reservations abandoned before the inference socket opens.
+                    timer = asyncio.get_running_loop().call_later(30, self.discard, key)
+                    self.pending[key] = lease, timer, keys
+                    await websocket.send_json({"type": "history.ready", "key": key})
+                finally:
+                    del data, message
+        except WebSocketDisconnect:
+            pass
+        except ValueError:
+            await websocket.close(code=4400)
+        finally:
+            for key in tuple(keys):
+                self.discard(key)
+            self.cache.discard(owner)
+
+
+def register_reply_history(app: FastAPI) -> ReplyHistoryService:
+    service = ReplyHistoryService(int(os.environ.get(
+        "SGLANG_OMNI_REPLY_HISTORY_CACHE_BYTES", str(DEFAULT_REPLY_HISTORY_CACHE_BYTES)
+    )))
+    app.websocket("/v1/chat/completions/realtime/history")(service.serve)
+
+    @app.get("/health/reply-history-audio")
+    async def history_health() -> dict[str, int]:
+        return service.cache.stats()
+
+    return service

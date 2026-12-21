@@ -8,7 +8,7 @@ from ipaddress import ip_address, ip_network
 import uvicorn
 
 from .app import InferenceGatewayConfig, UpstreamStage, create_inference_gateway_app
-from .history_audio import DEFAULT_REPLY_HISTORY_CACHE_BYTES
+from sglang_omni.serve.history_audio_wire import MAX_REPLY_HISTORY_AUDIO_BYTES
 from .speech_synthesis import GatewaySpeechConfig
 from sglang_omni.utils.framex_service_logs import (
     LOG_SPEC_VERSION,
@@ -71,10 +71,11 @@ def main() -> None:
         "http://127.0.0.1:50001/v1/tts/stream",
     ).strip()
     config = InferenceGatewayConfig(
-        reply_history_audio_cache_bytes=int(os.environ.get(
-            "SGLANG_OMNI_GATEWAY_REPLY_HISTORY_CACHE_BYTES",
-            str(DEFAULT_REPLY_HISTORY_CACHE_BYTES),
-        )),
+        reply_history_audio_bytes=(
+            MAX_REPLY_HISTORY_AUDIO_BYTES
+            if os.environ.get("SGLANG_OMNI_GATEWAY_REPLY_HISTORY_CACHE_BYTES") != "0"
+            else 0
+        ),
         prompt_debug_token=os.environ.get("SGLANG_OMNI_PROMPT_DEBUG_TOKEN", ""),
         stages={
             "classifier": UpstreamStage(

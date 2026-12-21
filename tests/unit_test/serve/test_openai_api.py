@@ -2418,3 +2418,38 @@ def test_unknown_reply_workload_class_is_rejected():
             model="qwen3-omni", messages=[{"role": "user", "content": "hi"}],
             runtime_workload_class="unregistered_workload",
         )
+
+
+def test_reply_history_is_local_to_worker_and_consumed_once():
+    from sglang_omni.serve.history_audio_wire import HISTORY_HEADER, history_frame
+
+    model = SuccessfulChatClient()
+    path = "/v1/chat/completions/realtime"
+    wav = b"history-audio"
+    ref = hashlib.sha256(wav).hexdigest()
+    manifest = {"refs": [ref], "uploads": [[ref, len(wav)]]}
+    with TestClient(create_app(model, model_name="qwen3-omni")) as client:
+        with client.websocket_connect(path + "/history") as history:
+            history.send_bytes(history_frame(manifest, memoryview(wav)))
+            key = history.receive_json()["key"]
+            headers = {HISTORY_HEADER: key}
+            with client.websocket_connect(path, headers=headers) as socket:
+                socket.send_json({
+                    "type": "request.start", "request_id": "turn", "contract_version": 2,
+                    "payload": {"messages": [{"role": "user", "content": [{"type": "audio"}]}]},
+                })
+                assert socket.receive_json()["type"] == "request.ready"
+                socket.send_json({"type": "request.commit", "request_id": "turn"})
+                assert socket.receive_json()["type"] == "response.completed"
+            assert model.requests[0].metadata["audios"] == [
+                "data:audio/wav;base64," + base64.b64encode(wav).decode()
+            ]
+            with client.websocket_connect(path, headers=headers) as stale:
+                assert stale.receive_json()["type"] == "reply.history_audio.miss"
+            with client.websocket_connect(path + "/history") as other:
+                other.send_json({"reply_history_audio": {"refs": [ref], "uploads": []}})
+                assert other.receive_json()["type"] == "reply.history_audio.miss"
+            history.send_json({"reply_history_audio": {"refs": [ref], "uploads": []}})
+            assert history.receive_json()["type"] == "history.ready"
+            assert client.get("/health/reply-history-audio").json()["windows"] == 1
+        assert client.get("/health/reply-history-audio").json()["used_bytes"] == 0

@@ -16,19 +16,17 @@ from typing import Any
 import websockets
 from fastapi import FastAPI, WebSocket
 from starlette.websockets import WebSocketDisconnect
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from sglang_omni.serve.runtime_monitor import GatewayWorkload
 from sglang_omni.serve.streaming_request import (
     ACTION_RECALL_DECISION_MODE,
     REPLY_FAILURE_LOGGED_CLOSE_REASON,
 )
-from sglang_omni.serve.inference_gateway.history_audio import (
-    DEFAULT_REPLY_HISTORY_CACHE_BYTES,
-    ReplyHistoryAudioCache,
-    ReplyHistoryAudioLease,
-    ReplyHistoryAudioMissing,
-    ReplyHistoryAudioOverloaded,
+from sglang_omni.serve.history_audio_wire import (
+    HISTORY_HEADER,
+    MAX_REPLY_HISTORY_AUDIO_BYTES,
+    history_frame,
     receive_gateway_frame,
 )
 from sglang_omni.serve.inference_gateway.speech_synthesis import (
@@ -100,11 +98,11 @@ class InferenceGatewayConfig:
     plain_reply_segment_max_chars: int = 120
     plain_reply_segment_max_delay_ms: float = 160.0
     prompt_debug_token: str = field(default="", repr=False)
-    reply_history_audio_cache_bytes: int = DEFAULT_REPLY_HISTORY_CACHE_BYTES
+    reply_history_audio_bytes: int = MAX_REPLY_HISTORY_AUDIO_BYTES
 
     def __post_init__(self) -> None:
-        if type(self.reply_history_audio_cache_bytes) is not int or self.reply_history_audio_cache_bytes < 0:
-            raise ValueError("gateway Reply history audio cache bytes must be a nonnegative integer")
+        if not 0 <= self.reply_history_audio_bytes <= MAX_REPLY_HISTORY_AUDIO_BYTES:
+            raise ValueError("invalid Reply history window")
         if self.stages.keys() != _STAGES:
             raise ValueError("gateway requires classifier, brain, reply, body, and expression")
         if self.request_timeout_seconds <= 0 or self.receive_idle_timeout_seconds <= 0:
@@ -195,7 +193,6 @@ class _Session:
         websocket: WebSocket,
         config: InferenceGatewayConfig,
         workload: GatewayWorkload | None = None,
-        history_audio_cache: ReplyHistoryAudioCache | None = None,
     ) -> None:
         self.workload = workload or GatewayWorkload()
         self.websocket = websocket
@@ -207,12 +204,8 @@ class _Session:
         self.media: dict[str, _Media] = {}
         self.media_refcounts: dict[str, int] = {}
         self.media_bytes = 0
-        self.reply_history_audio = (
-            history_audio_cache if history_audio_cache is not None
-            else ReplyHistoryAudioCache(config.reply_history_audio_cache_bytes)
-        )
-        self._reply_history_connection = object()
-        self._reply_history_leases: dict[str, ReplyHistoryAudioLease] = {}
+        self._history_socket = None
+        self._history_keys: dict[str, str] = {}
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self._stage_completed_at: dict[str, float] = {}
         self.send_lock = asyncio.Lock()
@@ -263,7 +256,7 @@ class _Session:
             "session_id": self.session_id,
             "root_session_id": self.root_session_id,
             "agent_session_id": self.agent_session_id,
-            "reply_history_audio_bytes": self.reply_history_audio.max_window_wav_bytes,
+            "reply_history_audio_bytes": self.config.reply_history_audio_bytes,
         }
         ready.update(
             availability_epoch=self.availability_epoch,
@@ -303,16 +296,14 @@ class _Session:
         if self.closed:
             return
         self.closed = True
-        self.reply_history_audio.discard(self._reply_history_connection)
         tasks = tuple(self.tasks.values())
         for task in tasks:
             task.cancel(cancel_reason)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self.tasks.clear()
-        for lease in self._reply_history_leases.values():
-            lease.release()
-        self._reply_history_leases.clear()
+        await self._close_history_socket()
+        self._history_keys.clear()
         flush_tasks = tuple(self.segment_flush_tasks.values())
         for task in flush_tasks:
             task.cancel()
@@ -360,34 +351,57 @@ class _Session:
             raise ValueError("gateway message must be an object")
         return value
 
+    async def _close_history_socket(self) -> None:
+        socket, self._history_socket = self._history_socket, None
+        if socket is not None:
+            await socket.close()
+
+    async def _request_history(self, spec: Any, data: memoryview) -> dict[str, Any]:
+        upstream = self.config.stages["reply"]
+        frame = history_frame(spec, data)
+        if self._history_socket is not None:
+            try:
+                await self._history_socket.send(frame)
+                return _json_object(await self._history_socket.recv())
+            except ConnectionClosed:
+                # A restarted Reply has no window. Reconnect before inference so
+                # missing references follow the normal Agent re-upload protocol.
+                await self._close_history_socket()
+        headers = {"Authorization": upstream.authorization} if upstream.authorization else None
+        self._history_socket = await websockets.connect(
+            upstream.url.rstrip("/") + "/history",
+            additional_headers=headers, proxy=None, close_timeout=1,
+        )
+        await self._history_socket.send(frame)
+        return _json_object(await self._history_socket.recv())
+
     async def _reserve_reply_history_audio(
         self, request_id: str, stage: str, spec: Any, payload: dict[str, Any], data: memoryview,
     ) -> bool:
-        try:
-            if stage != "reply":
-                raise ValueError("history audio references require a Reply request")
-            self._reply_history_leases[request_id] = self.reply_history_audio.restore(
-                self._reply_history_connection, spec, payload, data,
-            )
-        except ReplyHistoryAudioMissing:
-            await self.send({"type": "reply.history_audio.miss", "request_id": request_id})
-            return False
-        except (ReplyHistoryAudioOverloaded, ValueError) as exc:
-            overloaded = isinstance(exc, ReplyHistoryAudioOverloaded)
+        if stage != "reply" or "audios" in payload or not self.config.reply_history_audio_bytes:
             await self.send({
-                "type": "stage.error",
-                "request_id": request_id,
-                "code": "overloaded" if overloaded else "invalid_request",
-                "detail": str(exc),
-                "retryable": overloaded,
+                "type": "stage.error", "request_id": request_id, "code": "invalid_request",
+                "detail": "history references require a Reply without inline audio",
+                "retryable": False,
             })
             return False
-        return True
-
-    def _release_reply_history_audio(self, request_id: str) -> None:
-        lease = self._reply_history_leases.pop(request_id, None)
-        if lease is not None:
-            lease.release()
+        try:
+            result = await asyncio.wait_for(
+                self._request_history(spec, data), min(3.0, self.config.request_timeout_seconds)
+            )
+            if result.get("type") == "history.ready":
+                self._history_keys[request_id] = _string(result, "key")
+                return True
+            if result.get("type") not in {"reply.history_audio.miss", "stage.error"}:
+                raise ValueError("invalid Reply history response")
+        except (OSError, asyncio.TimeoutError, WebSocketException, ValueError):
+            await self._close_history_socket()
+            result = {
+                "type": "stage.error", "code": "provider_unavailable",
+                "detail": "Reply history unavailable", "retryable": True,
+            }
+        await self.send({**result, "request_id": request_id})
+        return False
 
     async def _put_media(self, message: dict[str, Any]) -> None:
         # Correlate retries without changing cached media identity or Worker headers.
@@ -1395,7 +1409,7 @@ class _Session:
         task.add_done_callback(lambda done: self._task_done(request_id, done))
 
     def _task_done(self, request_id: str, task: asyncio.Task[None]) -> None:
-        self._release_reply_history_audio(request_id)
+        self._history_keys.pop(request_id, None)
         self.tasks.pop(request_id, None)
         state = self.speech_speculations.pop(request_id, None)
         if state is not None:
@@ -1557,6 +1571,13 @@ class _Session:
                 }
             )
         finally:
+            # A failed connection may leave an unclaimed reservation on Reply.
+            key = self._history_keys.pop(request_id, None)
+            if key and self._history_socket is not None:
+                try:
+                    await asyncio.wait_for(self._history_socket.send(json.dumps({"release": key})), 1)
+                except (OSError, asyncio.TimeoutError, ConnectionClosed):
+                    pass  # Reply expires abandoned keys independently.
             completed_at = self._stage_completed_at.pop(request_id, None)
             if completed_at is not None:
                 emit_service_event(
@@ -1677,6 +1698,9 @@ class _Session:
             if upstream.authorization
             else None
         )
+        history_key = self._history_keys.get(request_id)
+        if history_key is not None:
+            headers = {**(headers or {}), HISTORY_HEADER: history_key}
         if stage == "brain":
             # Keep lineage bound in Gateway for the legacy Brain wire protocol.
             payload = {key: value for key, value in payload.items() if key != "log_context"}
@@ -1700,8 +1724,11 @@ class _Session:
                     separators=(",", ":"),
                 )
             )
-            self._release_reply_history_audio(request_id)
             ready = _json_object(await socket.recv())
+            self._history_keys.pop(request_id, None)
+            if history_key and ready.get("type") == "reply.history_audio.miss":
+                await self.send({"type": "reply.history_audio.miss", "request_id": request_id})
+                return
             if (
                 ready.get("type") != "request.ready"
                 or ready.get("request_id") != request_id
@@ -1974,7 +2001,6 @@ class _Session:
 def create_inference_gateway_app(config: InferenceGatewayConfig) -> FastAPI:
     app = FastAPI(title="sglang-omni-inference-gateway", version="4")
     workload = GatewayWorkload()
-    history_audio_cache = ReplyHistoryAudioCache(config.reply_history_audio_cache_bytes)
     install_framex_http_logging(app, service="omni-reply-worker")
     if config.prompt_debug_token:
         from sglang_omni.serve.prompt_debug_proxy import install_prompt_debug_proxy
@@ -2001,13 +2027,9 @@ def create_inference_gateway_app(config: InferenceGatewayConfig) -> FastAPI:
     async def health() -> dict[str, object]:
         return {**await ready(), "monitor": workload.monitor()}
 
-    @app.get("/health/reply-history-audio")
-    async def reply_history_audio_health() -> dict[str, int]:
-        return history_audio_cache.stats()
-
     @app.websocket("/v1/inference-session")
     async def inference_session(websocket: WebSocket) -> None:
-        session = _Session(websocket, config, workload, history_audio_cache)
+        session = _Session(websocket, config, workload)
         cancel_reason = None
         await websocket.accept()
         workload.connections += 1

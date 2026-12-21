@@ -13,6 +13,8 @@ from types import SimpleNamespace
 import pytest
 
 from fastapi.testclient import TestClient
+from sglang_omni.serve.history_audio_wire import HISTORY_HEADER
+from sglang_omni.serve.reply_history_audio import ReplyHistoryService
 from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
 from sglang_omni.utils.framex_service_logs import current_service_log_context
@@ -707,15 +709,61 @@ def _send_reply_history(socket, request_id, refs, uploads, *, messages=(), corru
             body = body[:-1] + b"!"
         socket.send_bytes(pack("!I", len(text)) + text + body)
 
-def test_reply_history_references_restore_slots_and_reject_stale_ones(monkeypatch) -> None:
+def _connect_history_worker(monkeypatch, budget, upstream_factory=_Upstream):
+    """Run the Reply history protocol on the same event loop as the test Gateway."""
+    service = ReplyHistoryService(budget)
     upstreams = []
 
-    def connect(*_args, **_kwargs):
-        peer = _Upstream()
+    class HistorySocket:
+        async def accept(self):
+            pass
+
+        async def send(self, frame):
+            field = "bytes" if isinstance(frame, bytes) else "text"
+            await self.incoming.put({"type": "websocket.receive", field: frame})
+
+        async def close(self):
+            await self.incoming.put({"type": "websocket.disconnect"})
+            await self.task
+
+        async def open(self):
+            self.incoming = asyncio.Queue()
+            self.outgoing = asyncio.Queue()
+            self.receive = self.incoming.get
+            self.send_json = self.outgoing.put
+            self.task = asyncio.create_task(service.serve(self))
+            return self
+
+        async def recv(self):
+            return json.dumps(await self.outgoing.get())
+
+    class InferenceSocket(upstream_factory):
+        async def __aexit__(self, *_args):
+            self.lease.release()
+
+        async def send(self, value):
+            await super().send(value)
+            if json.loads(value)["type"] == "request.start":
+                assert "audios" not in self.request_payload
+                self.lease.attach(self.request_payload)
+                self.restored = dict(self.request_payload)
+
+    def connect(url, **kwargs):
+        if url == "ws://reply/history":
+            return HistorySocket().open()
+        assert url == "ws://reply"
+        peer = InferenceSocket()
+        peer.lease = service.take(kwargs["additional_headers"][HISTORY_HEADER])
+        assert peer.lease is not None
         upstreams.append(peer)
         return peer
 
     monkeypatch.setattr(gateway_module.websockets, "connect", connect)
+    return service.cache, upstreams
+
+
+def test_reply_history_references_restore_slots_and_reject_stale_ones(monkeypatch) -> None:
+    cache, upstreams = _connect_history_worker(monkeypatch, 64 * 1024 * 1024)
     client = TestClient(create_inference_gateway_app(_config()))
     first, retained, new = b"first-wave", b"retained-wave", b"new-wave"
     messages = [
@@ -744,10 +792,11 @@ def test_reply_history_references_restore_slots_and_reject_stale_ones(monkeypatc
         _send_reply_history(socket, "stale", (first,), ())
         assert socket.receive_json() == {"type": "reply.history_audio.miss", "request_id": "stale"}
 
+    assert cache.used_bytes == 0
     assert len(upstreams) == 2
     for peer, original in zip(upstreams, [(first, retained, first), (retained, new, retained)]):
         assert peer.request_payload["messages"] == messages
-        assert [base64.b64decode(uri.split(",", 1)[1]) for uri in peer.request_payload["audios"]] == list(original)
+        assert [base64.b64decode(uri.split(",", 1)[1]) for uri in peer.restored["audios"]] == list(original)
         assert "reply_history_audio" not in peer.request_payload
 
 
@@ -762,10 +811,10 @@ def _assert_history_forwarded(socket):
 
 
 def test_history_audio_budget_evicts_the_least_recent_connection(monkeypatch) -> None:
-    monkeypatch.setattr(gateway_module.websockets, "connect", lambda *_a, **_k: _Upstream())
     a, b, c = (key * 1_024 for key in (b"a", b"b", b"c"))
     per_window = getsizeof("data:audio/wav;base64," + base64.b64encode(a).decode("ascii"))
-    config = _config(reply_history_audio_cache_bytes=2 * per_window)
+    cache, _ = _connect_history_worker(monkeypatch, 2 * per_window)
+    config = _config()
     with TestClient(create_inference_gateway_app(config)) as client:
         with (
             client.websocket_connect("/v1/inference-session") as socket_a,
@@ -783,7 +832,7 @@ def test_history_audio_budget_evicts_the_least_recent_connection(monkeypatch) ->
             _send_reply_history(socket_c, "c-warm", (c,), (c,))
             _assert_history_forwarded(socket_c)
 
-            stats = client.get("/health/reply-history-audio").json()
+            stats = cache.stats()
             assert stats == {"limit_bytes": 2 * per_window, "used_bytes": 2 * per_window, "windows": 2, "evictions": 1}
             _send_reply_history(socket_b, "b-evicted", (b,), ())
             assert socket_b.receive_json() == {"type": "reply.history_audio.miss", "request_id": "b-evicted"}
@@ -793,7 +842,7 @@ def test_history_audio_budget_evicts_the_least_recent_connection(monkeypatch) ->
             _assert_history_forwarded(socket_b)
             _send_reply_history(socket_b, "b-hit", (b,), ())
             _assert_history_forwarded(socket_b)
-        assert client.get("/health/reply-history-audio").json()["used_bytes"] == 0
+        assert cache.stats()["used_bytes"] == 0
         with client.websocket_connect("/v1/inference-session") as socket:
             _open_history_session(socket, "b")
             _send_reply_history(socket, "b-reconnected", (b,), ())
@@ -814,10 +863,10 @@ def test_history_audio_budget_counts_a_dropped_window_whose_request_is_still_sen
                 await asyncio.Future()
             await super().send(value)
 
-    monkeypatch.setattr(gateway_module.websockets, "connect", lambda *_a, **_k: HeldUpstream())
     a, b = b"a" * 1_024, b"b" * 1_024
     per_window = getsizeof("data:audio/wav;base64," + base64.b64encode(a).decode("ascii"))
-    with TestClient(create_inference_gateway_app(_config(reply_history_audio_cache_bytes=per_window))) as client:
+    cache, _ = _connect_history_worker(monkeypatch, per_window, HeldUpstream)
+    with TestClient(create_inference_gateway_app(_config())) as client:
         with client.websocket_connect("/v1/inference-session") as socket_b:
             _open_history_session(socket_b, "candidate")
             with client.websocket_connect("/v1/inference-session") as socket_a:
@@ -829,7 +878,7 @@ def test_history_audio_budget_counts_a_dropped_window_whose_request_is_still_sen
                 _assert_history_forwarded(socket_a)
                 _send_reply_history(socket_a, "drop-window", (), ())
                 _assert_history_forwarded(socket_a)
-                stats = client.get("/health/reply-history-audio").json()
+                stats = cache.stats()
                 assert (stats["windows"], stats["used_bytes"]) == (0, per_window)
 
                 _send_reply_history(socket_b, "cannot-fit", (b,), (b,))
@@ -839,7 +888,7 @@ def test_history_audio_budget_counts_a_dropped_window_whose_request_is_still_sen
                 )
                 socket_a.send_json({"type": "request.cancel", "request_id": "held"})
                 assert socket_a.receive_json()["type"] == "stage.cancelled"
-            assert client.get("/health/reply-history-audio").json()["used_bytes"] == 0
+            assert cache.stats()["used_bytes"] == 0
             _send_reply_history(socket_b, "can-fit", (b,), (b,))
             _assert_history_forwarded(socket_b)
 

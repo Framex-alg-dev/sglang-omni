@@ -819,6 +819,8 @@ def _register_chat_completions(app: FastAPI) -> None:
 def _register_chat_completions_realtime(app: FastAPI) -> None:
     """Receive one multimodal completion through binary-media WebSocket frames."""
 
+    from sglang_omni.serve.history_audio_wire import HISTORY_HEADER
+    from sglang_omni.serve.reply_history_audio import register_reply_history
     from sglang_omni.serve.streaming_request import (
         REPLY_FAILURE_LOGGED_CLOSE_REASON,
         inject_openai_media,
@@ -826,6 +828,7 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
         run_until_websocket_disconnect,
     )
 
+    history = register_reply_history(app)
     serving_model_version = os.environ.get("SGLANG_OMNI_MODEL_VERSION")
 
     @app.websocket("/v1/chat/completions/realtime")
@@ -841,10 +844,19 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
         )
         connected = False
         close_reason = "completed"
+        key = websocket.headers.get(HISTORY_HEADER)
+        lease = history.take(key) if key is not None else None
         try:
+            if key is not None and lease is None:
+                await websocket.accept()
+                await websocket.send_json({"type": "reply.history_audio.miss"})
+                await websocket.close()
+                return
             streamed = await receive_streamed_request(websocket)
             if streamed is None:
                 return
+            if lease is not None:
+                lease.attach(streamed.payload)
             outer_request_id = streamed.request_id
             logged_operation_id = correlation_id_or_digest(
                 outer_request_id, prefix="legacy_operation"
@@ -1189,6 +1201,8 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
             except RuntimeError:
                 pass
         finally:
+            if lease is not None:
+                lease.release()
             if connected:
                 emit_service_event(
                     "omni-reply-worker",

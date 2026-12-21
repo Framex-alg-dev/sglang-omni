@@ -351,9 +351,9 @@ Gateway 的 `/ready` 和 v4 `session.ready` 公布 `classifier`、`brain`、`rep
 
 支持 Reply 历史音频引用的 Gateway 在 `session.ready.reply_history_audio_bytes` 返回正整数的窗口上限。Agent 可在 `stage.request` 附带 `reply_history_audio`。其中 `refs` 按模型音频槽位排列，`uploads` 按二进制 WAV 追加顺序列出每个 SHA-256 和字节数。有新 WAV 时，通过单个 WebSocket 二进制帧发送四字节大端 JSON 长度、UTF-8 请求 JSON 和 WAV；全部命中时用 JSON 文本帧。
 
-Gateway 按连接保留最近一次引用窗口，并在提交 Worker 前按原顺序还原 `payload.audios`。缺少原音时返回 `reply.history_audio.miss`，此时尚未提交 Worker。Agent 可以在原截止时间内用同一个请求 ID 全量补传一次二进制窗口。Gateway 接受该窗口后，下轮可以继续按引用发送。旧 Gateway 仍收内联格式。
+Reply 按历史音频连接保留最近一次引用窗口，每个窗口的 WAV 合计最多 10 MiB。Gateway 首次收到引用时连接 Reply 的 `/v1/chat/completions/realtime/history`，转发引用和新增 WAV。Reply 校验并返回一次性引用，Gateway 通过推理 WebSocket 的 `X-Omni-Reply-History` 请求头传入。Reply 按原顺序还原 `payload.audios`。窗口缺失时 Gateway 在接受推理前返回 `reply.history_audio.miss`，Agent 可在原截止时间内用相同请求 ID 全量补传一次。会话断开后释放窗口，正在推理的音频保留到请求结束。未领取的一次性引用在 30 秒后释放。
 
-`SGLANG_OMNI_GATEWAY_REPLY_HISTORY_CACHE_BYTES` 设置每个 Gateway 进程中所有连接的历史音频预算，默认 64 MiB，设为 0 时关闭引用能力。预算按 Base64 字符串占用计费，涵盖缓存和仍待发送给 Worker 的历史音频。空间不足时优先淘汰最久未用的可回收窗口。可回收空间不足时，在提交 Worker 前返回可重试的 `overloaded`。可从 `/health/reply-history-audio` 核对上限、占用和淘汰次数。该预算独立于 WebSocket 帧、JSON 序列化和普通媒体的内存开销。
+先更新 Reply，再更新 Gateway。两个 WebSocket 必须指向同一个 Reply 进程。旧版内联音频仍可使用。Reply 的 `SGLANG_OMNI_REPLY_HISTORY_CACHE_BYTES` 控制进程总预算，默认 64 MiB。沿用 007 Dev 的 128 MiB 时在 Reply 设置为 `134217728`。Gateway 旧变量 `SGLANG_OMNI_GATEWAY_REPLY_HISTORY_CACHE_BYTES=0` 仍可关闭引用能力。预算按 Base64 字符串占用计费，包含窗口和在途请求。空间不足时淘汰最久未用的可回收窗口，仍不足则返回可重试的 `overloaded`。在 Reply 的 `/health/reply-history-audio` 查看上限、占用和淘汰次数。
 
 现有 `uploader` 独立处理 `artifacts/model-io` 的归档，无监听端口。按原角色保留 COS 私有凭据挂载及归档目录。 [COS 部署](../../deploy/MODEL_IO_COS.md) · [CLS 日志接入](../../deploy/cls/README.md)
 
