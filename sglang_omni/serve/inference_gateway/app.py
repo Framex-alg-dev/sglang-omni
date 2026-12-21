@@ -54,6 +54,7 @@ from sglang_omni.utils.framex_service_logs import (
 
 
 logger = logging.getLogger(__name__)
+_REPLY_TEXT_INTERVAL = 0.010
 _STAGES = frozenset({"classifier", "brain", "reply", "body", "expression"})
 _EVIDENCE_ROLES = frozenset({"user_audio", "user_camera", "avatar_state"})
 _EXPECTED_CANCEL_REASONS = frozenset(
@@ -1797,9 +1798,46 @@ class _Session:
                         name=f"reply-speech-segment-flush:{request_id}",
                     )
 
+            pending: dict[str, Any] | None = None
+            next_send = 0.0
+
+            async def send_delta(response: dict[str, Any]) -> None:
+                await self.send(
+                    {
+                        "type": "stage.delta",
+                        "request_id": request_id,
+                        "response": response,
+                    }
+                )
+
             while True:
-                event = _json_object(await socket.recv())
+                if pending is None:
+                    raw = await socket.recv()
+                else:
+                    # A fixed deadline also releases the last text during a pause.
+                    remaining = next_send - time.monotonic()
+                    try:
+                        raw = await asyncio.wait_for(socket.recv(), remaining)
+                    except asyncio.TimeoutError:
+                        await send_delta(pending)
+                        pending = None
+                        next_send = time.monotonic() + _REPLY_TEXT_INTERVAL
+                        continue
+                event = _json_object(raw)
                 event_type = event.get("type")
+                response = event.get("response", {})
+                text = (
+                    _reply_delta_text(response)
+                    if stage == "reply" and event_type == "response.delta"
+                    else ""
+                )
+                mergeable = bool(text) and _plain_reply_chunk(response)
+                if pending is not None and (
+                    not mergeable or not _same_reply_stream(pending, response)
+                ):
+                    await send_delta(pending)
+                    pending = None
+                    next_send = time.monotonic() + _REPLY_TEXT_INTERVAL
                 if event_type == "response.model_input":
                     model_input = event.get("model_input")
                     if not isinstance(model_input, dict):
@@ -1835,13 +1873,14 @@ class _Session:
                                         speech_speculation[0],
                                         spoken_delta,
                                     )
-                    await self.send(
-                        {
-                            "type": "stage.delta",
-                            "request_id": request_id,
-                            "response": event.get("response", {}),
-                        }
-                    )
+                    if mergeable and pending is not None:
+                        pending["choices"][0]["delta"]["content"] += text
+                    elif mergeable and time.monotonic() < next_send:
+                        pending = response
+                    else:
+                        await send_delta(response)
+                        if text:
+                            next_send = time.monotonic() + _REPLY_TEXT_INTERVAL
                     continue
                 if event_type == "response.completed":
                     if speech_speculation is not None:
@@ -2125,6 +2164,23 @@ def _one_of(value: dict[str, Any], key: str, allowed: set[str] | frozenset[str])
     if item not in allowed:
         raise ValueError(f"{key} is unsupported")
     return item
+
+
+def _plain_reply_chunk(response: dict[str, Any]) -> bool:
+    # Only combine plain text. Preserve role, usage, audio and finish events.
+    choice = response["choices"][0]
+    return (
+        response.keys() <= {"id", "object", "created", "model", "choices"}
+        and choice.keys() <= {"index", "delta", "finish_reason"}
+        and choice.get("finish_reason") is None
+        and choice["delta"].keys() == {"content"}
+    )
+
+
+def _same_reply_stream(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    return all(
+        left.get(key) == right.get(key) for key in ("id", "object", "created", "model")
+    ) and left["choices"][0].get("index") == right["choices"][0].get("index")
 
 
 def _reply_delta_text(value: object) -> str:

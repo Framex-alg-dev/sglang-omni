@@ -1640,3 +1640,72 @@ def test_invalid_stage_log_context_has_terminal_and_leaves_media_evictable():
         put("frame-2")
         assert socket.receive_json() == {"type": "media.evicted", "media_id": "frame-1"}
         assert socket.receive_json()["type"] == "media.ack"
+
+
+@pytest.mark.parametrize("stage", ["reply", "classifier", "brain", "body", "expression"])
+def test_only_reply_batches_text_before_finish(monkeypatch, stage):
+    class Stream(_Upstream):
+        async def send(self, value):
+            if json.loads(value)["type"] != "request.commit":
+                return await super().send(value)
+            for text in ["你", "好", "！", None]:
+                choice = {
+                    "delta": {"content": text} if text else {},
+                    "finish_reason": None if text else "stop",
+                }
+                await self.events.put(json.dumps({
+                    "type": "response.delta",
+                    "response": {"choices": [choice]},
+                }))
+            await self.events.put(json.dumps({"type": "response.completed"}))
+
+    monkeypatch.setattr(gateway_module.websockets, "connect", lambda *a, **kw: Stream())
+    monkeypatch.setattr(gateway_module, "_REPLY_TEXT_INTERVAL", 30)
+    sent = []
+
+    async def record(event):
+        sent.append(event)
+
+    session = gateway_module._Session(SimpleNamespace(send_json=record), _config())
+    asyncio.run(session._forward_stage("request", stage, {}, (), None))
+    assert sent[-1]["type"] == "stage.completed"
+    choices = [event["response"]["choices"][0] for event in sent[:-1]]
+    assert choices[-1]["finish_reason"] == "stop"
+    texts = [choice["delta"]["content"] for choice in choices[:-1]]
+    assert texts == (["你", "好！"] if stage == "reply" else ["你", "好", "！"])
+
+
+def test_reply_flushes_during_pause_and_drops_cancelled_tail(monkeypatch):
+    class Stream(_Upstream):
+        async def send(self, value):
+            if json.loads(value)["type"] != "request.commit":
+                await super().send(value)
+            else:
+                self.push("首")
+
+        def push(self, text):
+            self.events.put_nowait(json.dumps({
+                "type": "response.delta",
+                "response": {"choices": [{"delta": {"content": text}}]},
+            }))
+
+    async def run():
+        stream = Stream()
+        monkeypatch.setattr(gateway_module.websockets, "connect", lambda *a, **kw: stream)
+        sent = asyncio.Queue()
+        session = gateway_module._Session(SimpleNamespace(send_json=sent.put), _config())
+        task = asyncio.create_task(session._forward_stage("request", "reply", {}, (), None))
+        first = await asyncio.wait_for(sent.get(), 1)
+        assert gateway_module._reply_delta_text(first["response"]) == "首"
+        stream.push("中")
+        stream.push("间")
+        middle = await asyncio.wait_for(sent.get(), 1)
+        assert gateway_module._reply_delta_text(middle["response"]) == "中间"
+        stream.push("尾")
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert sent.empty()
+
+    asyncio.run(run())
