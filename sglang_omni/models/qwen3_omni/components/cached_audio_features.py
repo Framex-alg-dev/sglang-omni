@@ -18,6 +18,7 @@ from typing import Any, Iterator
 
 import numpy as np
 import torch
+from transformers import WhisperFeatureExtractor
 
 
 class CachedAudioFeatureExtractor:
@@ -29,6 +30,9 @@ class CachedAudioFeatureExtractor:
         ttl_seconds: float = 900,
     ) -> None:
         self._extractor = extractor
+        self._fixed_padding = (
+            isinstance(extractor, WhisperFeatureExtractor) and extractor.dither == 0
+        )
         self._max_bytes = max_bytes
         self._ttl_seconds = ttl_seconds
         self._entries: OrderedDict[
@@ -138,25 +142,30 @@ class CachedAudioFeatureExtractor:
                 and prefix_len < len(item_keys)
                 and item_keys[:prefix_len] == previous_keys
             ):
-                suffix_indices = list(range(prefix_len, len(audio)))
-                longest_idx = lengths.index(max_length)
-                extraction_indices = list(suffix_indices)
-                if longest_idx < prefix_len:
-                    extraction_indices.append(longest_idx)
-                extracted = self._extractor(
-                    [audio[idx] for idx in extraction_indices], **kwargs
-                )
+                suffix = list(audio[prefix_len:])
+                num_new = len(suffix)
+                if (
+                    self._fixed_padding
+                    and kwargs.get("padding") in (True, "longest")
+                    and kwargs.get("truncation") is False
+                    and kwargs.get("max_length") is None
+                ):
+                    # Let Whisper pad the raw suffix to the original batch width
+                    # before STFT. Manually padding would mark silence as valid.
+                    kwargs = dict(kwargs, padding="max_length", max_length=previous_max)
+                else:
+                    # Preserve the extractor's own padding and truncation rules.
+                    longest_idx = lengths.index(max_length)
+                    if longest_idx < prefix_len:
+                        suffix.append(audio[longest_idx])
+                extracted = self._extractor(suffix, **kwargs)
                 if set(extracted) == {"input_features", "attention_mask"}:
                     combined = {
                         name: (
-                            torch.cat(
-                                [previous_data[name], values[: len(suffix_indices)]],
-                                dim=0,
-                            )
+                            torch.cat([previous_data[name], values[:num_new]], dim=0)
                             if isinstance(values, torch.Tensor)
                             else np.concatenate(
-                                [previous_data[name], values[: len(suffix_indices)]],
-                                axis=0,
+                                [previous_data[name], values[:num_new]], axis=0
                             )
                         )
                         for name, values in extracted.items()
