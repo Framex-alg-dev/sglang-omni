@@ -177,9 +177,17 @@ def test_body_usage_differs_by_window_without_changing_candidates():
             assert len(after) == 5
             assert after[:3] == before[:3] and after[4] == before[4]
             changed[mode].add(code)
-    assert len(changed["user_request"]) == 22
-    assert len(changed["speech_window"]) == 20
-    assert len(changed["user_request"] | changed["speech_window"]) == 23
+    assert len(changed["user_request"]) == 23
+    assert len(changed["speech_window"]) == 21
+    assert len(changed["user_request"] | changed["speech_window"]) == 24
+    assert {"_L_H", "_L_k"} <= changed["user_request"] & changed["speech_window"]
+    first = r14_audio._body_rows("user_request")
+    speech = r14_audio._body_rows("speech_window")
+    assert first["_L_H"] == speech["_L_H"]
+    assert "仅用户开心/用户觉得开心" in first["_L_H"]
+    assert first["_L_k"] != speech["_L_k"]
+    for rows in (first, speech):
+        assert "用户拜托数字人时" in rows["_L_k"]
     assert r14_audio._rows()["body"] == base
 
 
