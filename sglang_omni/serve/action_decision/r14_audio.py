@@ -80,10 +80,30 @@ def _rows() -> dict[str, dict[str, str]]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+@lru_cache(maxsize=2)
+def _body_rows(mode: str) -> dict[str, str]:
+    """Apply the stage-specific usage column without changing the base catalog."""
+    path = Path(__file__).resolve().parents[2] / "assets" / "action_r14_body_usage.json"
+    usages = json.loads(path.read_text(encoding="utf-8"))[mode]
+    rows = _rows()["body"].copy()
+    for code, usage in usages.items():
+        if code.startswith("_ctrl") or code not in rows:
+            raise ValueError(f"invalid R14 body usage code: {code}")
+        if not isinstance(usage, str) or not usage.strip() or any(c in usage for c in "|\r\n"):
+            raise ValueError(f"invalid R14 body usage text: {code}")
+        key, name, definition, _, boundary = rows[code].split(" | ")
+        rows[code] = " | ".join((key, name, definition, usage, boundary))
+    return rows
+
+
 def system_prompt(request: ActionDecisionRequest, catalog: ResolvedCatalog) -> str:
     if catalog.mapping_hash != _MAPPING:
         raise ValueError("R14 audio requires the fixed210 token mapping")
-    rows = _rows()[request.channel.value]
+    # Explicit action_request targets share user_request mode but have no draft edits.
+    if request.channel is DecisionChannel.BODY and request.requested_action is None:
+        rows = _body_rows(request.runtime_context["decision_mode"])
+    else:
+        rows = _rows()[request.channel.value]
     tag = "ACTION" if request.channel is DecisionChannel.BODY else "EXPRESSION"
     # Reuse the exact entries (including controls) and ordering of the grammar.
     # Never silently shrink the Agent's candidate list to match the asset.

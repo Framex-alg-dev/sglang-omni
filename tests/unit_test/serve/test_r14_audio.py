@@ -153,3 +153,60 @@ def test_text_only_avatar_window(channel):
     final = r14_audio.user_content(speech)[-1]["text"]
     assert "本次目标文本 AVATAR_CURRENT_TEXT" in final and "avatar_speech_audio" not in final
     assert '"typed_text":"比个十"' in final and "我来试试" in final and "好的" in final
+
+
+def test_body_usage_differs_by_window_without_changing_candidates():
+    base = r14_audio._rows()["body"].copy()
+    changed = {}
+    for mode, roles in (
+        ("user_request", ["user_audio"]),
+        ("speech_window", ["avatar_speech_audio"]),
+    ):
+        request = _request("body", mode, roles)
+        codes = list(reversed(base))
+        rendered = r14_audio.system_prompt(request, _catalog(codes))
+        lines = rendered.splitlines()[-len(codes):]
+        assert [line.split(" | ")[0] for line in lines] == codes
+        changed[mode] = set()
+        for code, line in zip(codes, lines):
+            if line == base[code]:
+                continue
+            assert not code.startswith("_ctrl")
+            before = base[code].split(" | ")
+            after = line.split(" | ")
+            assert len(after) == 5
+            assert after[:3] == before[:3] and after[4] == before[4]
+            changed[mode].add(code)
+    assert len(changed["user_request"]) == 22
+    assert len(changed["speech_window"]) == 20
+    assert len(changed["user_request"] | changed["speech_window"]) == 23
+    assert r14_audio._rows()["body"] == base
+
+
+@pytest.mark.parametrize("roles", [
+    ["avatar_speech_audio"],
+    ["user_context_audio", "avatar_speech_audio"],
+])
+def test_body_usage_keeps_distinct_persona_guidance_and_explicit_targets(roles):
+    catalog = _catalog(["_B_v", "_l_a", "_ctrl_a"])
+    original = r14_audio._rows()["body"]
+    speech = _request("body", "speech_window", roles)
+    reaction = _request("body", "user_request", ["user_audio"])
+    target = replace(_request("body", "user_request", []), requested_action="撩一下头发")
+    for request in (speech, reaction, target):
+        assert r14_audio.selected(request, MODEL, MODEL)
+    spoken = r14_audio.system_prompt(speech, catalog).splitlines()[-3:]
+    first = r14_audio.system_prompt(reaction, catalog).splitlines()[-3:]
+    assert "历史人物慎重选择" in spoken[0] and "历史人物不得选择" in first[0]
+    assert spoken[1] == original["_l_a"] and "历史人物慎重选择" in first[1]
+    assert r14_audio.system_prompt(target, catalog).splitlines()[-3:] == [
+        original["_B_v"], original["_l_a"], original["_ctrl_a"],
+    ]
+    assert r14_audio.system_prompt(speech, catalog).splitlines()[-3:] == spoken
+
+
+def test_body_usage_does_not_affect_expression_catalog():
+    request = _request("expression", "user_request", ["user_audio"])
+    rows = r14_audio._rows()["expression"]
+    rendered = r14_audio.system_prompt(request, _catalog(list(rows)))
+    assert rendered.splitlines()[-len(rows):] == list(rows.values())
