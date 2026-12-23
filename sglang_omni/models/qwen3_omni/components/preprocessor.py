@@ -5,11 +5,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import hashlib
 import json
 import logging
 import os
-import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -43,6 +43,7 @@ from sglang_omni.preprocessing import (
 )
 from sglang_omni.profiler.event_recorder import emit as _emit_event
 from sglang_omni.proto import StagePayload
+from sglang_omni.scheduling.stage_cache import StageOutputCache
 from sglang_omni.utils.async_jsonl import enqueue_jsonl
 from sglang_omni.utils.prepared_media_cache import PreparedMediaCache
 from sglang_omni.utils.structured_logs import emit_structured_log
@@ -240,6 +241,21 @@ def _is_pretokenized_prompt(inputs: Any) -> bool:
     )
 
 
+class _CachedImageProcessor:
+    """Supply one request's pixels while HF still expands and tokenizes its prompt."""
+
+    def __init__(self, processor: Any, inputs: dict[str, torch.Tensor]):
+        self._processor = processor
+        self._inputs = inputs
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._processor, name)
+
+    def __call__(self, images: Any, **kwargs: Any) -> dict[str, torch.Tensor]:
+        # A downstream in-place edit must never reach another request.
+        return {key: value.clone() for key, value in self._inputs.items()}
+
+
 class Qwen3OmniPreprocessor:
     """CPU-side preprocessing and tokenization using the HF processor."""
 
@@ -344,8 +360,68 @@ class Qwen3OmniPreprocessor:
         ] = OrderedDict()
         self._action_token_blueprint_limit = 64
         self._action_token_blueprint_invalid_scopes: set[str] = set()
+        # Process-local and tied to this loaded checkpoint, never shared on reload.
+        cache_mb = int(os.getenv("SGLANG_OMNI_QWEN3_IMAGE_CACHE_MB", "256"))
+        self._image_input_cache = StageOutputCache(
+            max_size=32,
+            max_bytes=cache_mb * 1024**2,
+            cache_device="cpu",
+            ttl_seconds=60,
+            owner_fn=lambda key: key.partition("|owner=")[2],
+        )
+
+    def _image_input_key(self, images: Any, metadata: dict[str, Any]) -> str | None:
+        # Match the encoder's private media scope. Without a reusable owner
+        # the entry would be request-local, so skip the copy entirely.
+        owner = metadata.get("media_cache_owner") or metadata.get("session_instance_id")
+        if not owner or not self._image_input_cache.max_bytes:
+            return None
+        if metadata.get("task") in {
+            "action_suffix_scoring",
+            "action_direct",
+            "timeline_detection",
+        }:
+            return None
+        if isinstance(images, list):
+            if len(images) != 1:
+                return None
+            images = images[0]
+        if not isinstance(images, str) or not images.startswith("data:image/"):
+            return None
+        if ";base64," not in images[:128]:
+            return None
+        # Hash the entire immutable URI. Paths, remote references and prepared
+        # images deliberately follow the original loader on every request.
+        image_processor = getattr(self.processor, "image_processor", None)
+        if not hasattr(image_processor, "to_json_string"):
+            return None
+        try:
+            context = json.dumps(
+                [self.model_dir, image_processor.to_json_string()]
+            )
+        except (TypeError, ValueError):
+            return None
+        digest = hashlib.sha256(context.encode())
+        digest.update(images.encode())
+        return _contextualize_cache_key(digest.hexdigest(), owner=owner)
+
+    def _store_image_inputs(self, key: str, inputs: dict[str, Any]) -> None:
+        values = build_image_mm_inputs(inputs)
+        if not all(
+            isinstance(v, torch.Tensor) and v.device.type == "cpu"
+            for v in values.values()
+        ):
+            return
+        nbytes = sum(v.numel() * v.element_size() for v in values.values())
+        if nbytes > (self._image_input_cache.max_bytes or 0):
+            return
+        # StageOutputCache detaches tensors but does not own their storage.
+        self._image_input_cache.put(
+            key, {k: v.detach().clone() for k, v in values.items()}
+        )
 
     def release_session(self, owner: str) -> None:
+        self._image_input_cache.release_owner(owner)
         self._action_context_cache.release_session(owner)
         self._decoded_audio_cache.release_session(owner)
         if hasattr(self, "_cached_audio_features"):
@@ -941,6 +1017,8 @@ class Qwen3OmniPreprocessor:
 
     async def _call_impl(self, payload: StagePayload) -> StagePayload:
         inputs = payload.request.inputs
+        image_input_key = None
+        cached_image = None
         if _is_pretokenized_prompt(inputs):
             return self._preprocess_train_inputs(payload, inputs)
         if isinstance(inputs, dict):
@@ -1021,6 +1099,12 @@ class Qwen3OmniPreprocessor:
                 else None
             )
             action_context_cache_status = "hit" if cached_context is not None else "miss"
+            if raw_images is not None and raw_audios is None and raw_videos is None:
+                image_input_key = self._image_input_key(
+                    raw_images, payload.request.metadata
+                )
+                if image_input_key is not None:
+                    cached_image = self._image_input_cache.get(image_input_key)
 
             # Count explicit audio inputs (for placeholder insertion)
             if raw_audios:
@@ -1031,7 +1115,12 @@ class Qwen3OmniPreprocessor:
             # Reuse the category stage's loaded media for the child stage.
             # The child still renders its own text prompt, while media loading
             # and decoding happen only once for this logical turn.
-            if cached_context is not None:
+            if cached_image is not None:
+                # One placeholder still participates in message validation.
+                images = raw_images if isinstance(raw_images, list) else [raw_images]
+                videos, sampled_video_fps, extracted_audio_from_video = [], None, []
+                audios_result = []
+            elif cached_context is not None:
                 images = cached_context["images"]
                 videos = cached_context["videos"]
                 audios = cached_context["audios"]
@@ -1229,7 +1318,15 @@ class Qwen3OmniPreprocessor:
                     **processor_kwargs,
                 )
         else:
-            hf_inputs = self.processor(
+            processor = self.processor
+            if cached_image is not None:
+                # Never swap the shared processor, even temporarily. Other requests
+                # may be decoding different images on the same worker.
+                processor = copy.copy(processor)
+                processor.image_processor = _CachedImageProcessor(
+                    self.processor.image_processor, cached_image
+                )
+            hf_inputs = processor(
                 text=processor_text if use_blueprint else prompt_text,
                 images=images or None,
                 videos=videos or None,
@@ -1352,6 +1449,19 @@ class Qwen3OmniPreprocessor:
             "audio": build_audio_mm_inputs(hf_inputs),
             "video": build_video_mm_inputs(hf_inputs),
         }
+        if image_input_key is not None:
+            if cached_image is None:
+                self._store_image_inputs(image_input_key, hf_inputs)
+            _emit_event(
+                request_id=payload.request_id,
+                stage=None,
+                event_name="image_input_cache",
+                metadata={
+                    "hit": cached_image is not None,
+                    "bytes": self._image_input_cache.current_bytes,
+                    "evictions": self._image_input_cache.eviction_count,
+                },
+            )
         if use_audio_in_video is not None:
             full_mm_inputs["video"]["use_audio_in_video"] = bool(use_audio_in_video)
 
