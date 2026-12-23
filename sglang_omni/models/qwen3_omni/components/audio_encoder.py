@@ -15,6 +15,25 @@ AUDIO_TOWER_PREFIX = ("thinker.audio_tower.", "audio_tower.")
 AUDIO_TOWER_CLASS = hf_modeling.Qwen3OmniMoeAudioEncoder
 
 
+def _prepare_audio_windows(
+    tower: nn.Module, features: torch.Tensor, frame_counts: torch.Tensor
+) -> dict[str, torch.Tensor]:
+    """Keep split boundaries on the host for eager and SDPA attention."""
+    # Transformers splits Q, K and V using lengths.tolist() in every layer.
+    # Prepare the same windows once, before the first layer, so those reads
+    # never synchronize CUDA. Feature data and index_select stay on device.
+    counts = frame_counts.to(device="cpu", dtype=torch.long)
+    padded, chunks = hf_modeling.chunk_and_pad_features(features, counts, tower.n_window)
+    return {
+        "padded_feature": padded,
+        "chunk_lengths": chunks,
+        "valid_indices": hf_modeling.get_valid_indices(chunks).to(features.device),
+        "cu_seqlens": hf_modeling.get_audio_cu_seqlens(
+            chunks, counts, tower.n_window_infer, tower.n_window
+        ),
+    }
+
+
 def _build_audio_tower(
     model_path: str,
     *,
@@ -75,10 +94,19 @@ class Qwen3OmniAudioEncoder(nn.Module):
                 "audio_feature_lengths or feature_attention_mask is required"
             )
 
+        features = input_features.to(device=self._device, dtype=self.audio_tower.dtype)
+        windows = {}
+        if features.is_cuda and not hf_modeling.is_flash_attention_requested(
+            self.audio_tower.config
+        ):
+            windows = _prepare_audio_windows(
+                self.audio_tower, features, audio_feature_lengths
+            )
         audio_feature_lengths = audio_feature_lengths.to(self._device, dtype=torch.long)
         outputs = self.audio_tower(
-            input_features.to(device=self._device, dtype=self.audio_tower.dtype),
+            features,
             feature_lens=audio_feature_lengths,
+            **windows,
         )
         audio_embeds = outputs.last_hidden_state
         audio_output_lengths = self._downsample_lengths(audio_feature_lengths)
