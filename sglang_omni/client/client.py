@@ -298,8 +298,12 @@ class _ReplyAttempt:
     cancelled: bool = False
 
 
-def _partial_kv_eos(result: Any) -> bool:
-    return isinstance(result, dict) and result.get("partial_kv_eos") is True and not result.get("text")
+def _empty_reply_eos(result: Any) -> bool:
+    return (
+        isinstance(result, dict)
+        and (result.get("partial_kv_eos") is True or result.get("first_token_eos") is True)
+        and not any(result.get(key) for key in ("text", "audio", "tool_calls"))
+    )
 
 
 def _can_retry_reply(request: OmniRequest) -> bool:
@@ -1341,13 +1345,13 @@ class Client:
                             if isinstance(msg, StreamMessage):
                                 emitted = True
                                 yield self._stream_builder(req_id, msg)
-                            elif attempt and active_id == req_id and not emitted and _partial_kv_eos(msg.result):
+                            elif attempt and active_id == req_id and not emitted and _empty_reply_eos(msg.result):
                                 retry = True
                             else:
                                 yield self._result_builder(req_id, msg.result)
                 else:
                     result = await self._coordinator.submit(active_id, omni_request)
-                    if attempt and active_id == req_id and _partial_kv_eos(result):
+                    if attempt and active_id == req_id and _empty_reply_eos(result):
                         retry = True
                     else:
                         yield self._result_builder(req_id, result)
@@ -1356,6 +1360,15 @@ class Client:
                 if attempt.cancelled:
                     raise asyncio.CancelledError()
                 active_id = attempt.active_id = f"{req_id}-retry-{uuid.uuid4().hex}"
+                metadata = {**omni_request.metadata, "_reply_cold_retry": True}
+                inputs = omni_request.inputs
+                # Keep the CPU clip cache. Refresh audio embeddings only for
+                # multi-clip audio without visual inputs, on this single retry.
+                if isinstance(inputs, dict) and not inputs.get("images") and not inputs.get("videos"):
+                    audio = inputs.get("audios")
+                    if isinstance(audio, list) and len(audio) > 1:
+                        metadata["_reply_retry_encoder_owner"] = "reply-retry:" + uuid.uuid4().hex
+                omni_request = replace(omni_request, metadata=metadata)
                 logger.info("reply_partial_kv_eos_retry request_id=%s attempt_id=%s", req_id, active_id)
         finally:
             if attempt is not None:

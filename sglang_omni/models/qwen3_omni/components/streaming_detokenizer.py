@@ -313,6 +313,8 @@ class StreamingDetokenizeScheduler:
 
         completion_ids = thinker_out.get("output_ids") or []
         completion_tokens = len(completion_ids)
+        if thinker_out.get("first_token_eos"):
+            result["first_token_eos"] = True
         if thinker_out.get("partial_kv_eos"):
             result["partial_kv_eos"] = True
 

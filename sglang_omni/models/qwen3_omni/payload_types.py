@@ -35,6 +35,7 @@ class ThinkerOutput(TypedDict, total=False):
     """Normalized thinker output used for decoding and streaming."""
 
     output_ids: list[int]
+    first_token_eos: bool
     partial_kv_eos: bool
     step: int
     is_final: bool

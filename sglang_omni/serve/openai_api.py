@@ -938,6 +938,11 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                 model_id=model,
                 model_version=gen_req.metadata.get("model_version") or serving_model_version,
             )
+            delta_timing = {
+                "origin_unix_us": time.time_ns() // 1000,
+                "ready_us": [],
+                "sent_us": [],
+            }
             model_started = time.perf_counter()
             archive_started = time.time()
             archive_context = {
@@ -969,6 +974,7 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                         model=model,
                         audio_format=audio_format,
                         model_started=model_started,
+                        delta_timing=delta_timing,
                     ),
                     abort=lambda: client.abort(request_id),
                 )
@@ -988,6 +994,7 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                     request_id=trace_request_id,
                     invocation_id=request_id,
                     sequence=4,
+                    delta_timing=delta_timing,
                     root_session_id=root_session_id,
                     agent_session_id=agent_session_id,
                     turn_id=turn_id,
@@ -1014,6 +1021,7 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                     request_id=trace_request_id,
                     invocation_id=request_id,
                     sequence=4,
+                    delta_timing=delta_timing,
                     root_session_id=root_session_id,
                     agent_session_id=agent_session_id,
                     turn_id=turn_id,
@@ -1040,6 +1048,7 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                     request_id=trace_request_id,
                     invocation_id=request_id,
                     sequence=4,
+                    delta_timing=delta_timing,
                     root_session_id=root_session_id,
                     agent_session_id=agent_session_id,
                     turn_id=turn_id,
@@ -1101,6 +1110,7 @@ def _register_chat_completions_realtime(app: FastAPI) -> None:
                 turn_id=turn_id,
                 transport="websocket",
                 agent_response=archived_output,
+                delta_timing=delta_timing,
                 total_ms=round((time.perf_counter() - started) * 1000.0, 3),
             )
             emit_service_event(
@@ -1258,6 +1268,7 @@ async def _send_chat_websocket_response(
     model: str,
     audio_format: str,
     model_started: float,
+    delta_timing: dict[str, Any],
 ) -> tuple[dict[str, Any], float | None]:
     if req.stream:
         archived_events: list[dict[str, Any]] = []
@@ -1276,6 +1287,7 @@ async def _send_chat_websocket_response(
             if encoded == STREAM_DONE_SENTINEL:
                 continue
             response_value = json.loads(encoded)
+            delta_timing["ready_us"].append(round((time.perf_counter() - model_started) * 1e6))
             archived_events.append(response_value)
             await websocket.send_json(
                 {
@@ -1284,6 +1296,7 @@ async def _send_chat_websocket_response(
                     "response": response_value,
                 }
             )
+            delta_timing["sent_us"].append(round((time.perf_counter() - model_started) * 1e6))
             if first_text_sent_ms is None and any(
                 choice.get("delta", {}).get("content")
                 for choice in response_value.get("choices", ())

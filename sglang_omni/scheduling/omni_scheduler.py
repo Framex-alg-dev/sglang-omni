@@ -462,6 +462,10 @@ class OmniScheduler:
                 "break lockstep scheduling"
             )
             prefill_coalesce_requests = 0
+        self.router_batch_wait_s = (
+            0.009 if os.getenv("OMNI_ROUTER_BATCH_WAIT") == "1" and int(server_args.tp_size) == 1
+            else 0.0
+        )
         self.prefill_coalesce_requests = int(prefill_coalesce_requests)
         self.prefill_coalesce_wait_s = float(prefill_coalesce_wait_ms) / 1e3
         self.prefill_coalesce_when_idle = bool(prefill_coalesce_when_idle)
@@ -2043,6 +2047,17 @@ class OmniScheduler:
                     return _Upstream.get_new_batch_prefill(self, running_batch)
                 finally:
                     self.waiting_queue.extend(deferred)
+        # Only wait on a partial router cohort. Never delay an isolated call,
+        # an active decode, or a chunk that already owns KV slots.
+        budget = getattr(self, "router_batch_wait_s", 0.0)
+        if (
+            budget
+            and self.chunked_req is None
+            and (running_batch is None or running_batch.is_empty())
+            and _wait_for_router_batch(self.waiting_queue, budget, time.perf_counter())
+        ):
+            return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
+
         # Note: (maydomine) batch prefill admissions to amortize the fixed step
         # cost; the oldest-request deadline survives partial admission and aborts.
         #
@@ -3877,15 +3892,32 @@ class OmniScheduler:
         self._stream_done_handler(req_data)
 
 
+def _wait_for_router_batch(waiting, budget, now):
+    if not 2 <= len(waiting) < 4:
+        return False
+    for req in waiting:
+        if not getattr(req, "rid", "").startswith("classification-"):
+            return False
+        entered = getattr(req, "_coalesce_enqueue_t", None)
+        if entered is None or now - entered >= budget:
+            return False
+    return True
+
+
 def _remove_from_batch(batch: Any, request_id: str) -> None:
     if batch is None:
         return
-    remaining_reqs = []
-    for req in batch.reqs:
-        if req.rid == request_id:
-            _detach_request_data(req)
-        else:
-            remaining_reqs.append(req)
-    batch.reqs = remaining_reqs
-    if not batch.reqs:
-        batch.batch_is_full = False
+    keep = [i for i, req in enumerate(batch.reqs) if req.rid != request_id]
+    if len(keep) == len(batch.reqs):
+        return
+    removed = [req for req in batch.reqs if req.rid == request_id]
+    # Live scheduler batches carry row-aligned lengths, KV slots and sampling
+    # state. Removing only reqs can pair a surviving mixed decode with the
+    # aborted row's length. Result-only snapshots omit the live tensors.
+    if keep and getattr(batch, "seq_lens", None) is not None:
+        batch.filter_batch(keep_indices=keep)
+    else:
+        batch.reqs = [batch.reqs[i] for i in keep]
+    for req in removed:
+        _detach_request_data(req)
+    batch.batch_is_full = False

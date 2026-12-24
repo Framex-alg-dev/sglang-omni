@@ -874,6 +874,11 @@ def test_chat_websocket_accepts_binary_media_then_commits() -> None:
 @pytest.mark.parametrize("stream", [True, False])
 def test_reply_terminal_summary_records_first_delivered_text(monkeypatch, stream) -> None:
     events = []
+    traces = []
+    monkeypatch.setattr(
+        "sglang_omni.serve.openai_api.emit_model_trace",
+        lambda *args, **fields: traces.append((args, fields)),
+    )
     monkeypatch.setenv("SGLANG_OMNI_MODEL_VERSION", "deployed-reply-v1")
     monkeypatch.setattr(
         "sglang_omni.serve.openai_api.emit_service_event",
@@ -894,6 +899,14 @@ def test_reply_terminal_summary_records_first_delivered_text(monkeypatch, stream
     assert summary["model_version"] == "deployed-reply-v1"
     assert summary["input_prepare_ms"] >= 0
     assert 0 <= summary["first_text_sent_ms"] <= summary["model_stream_and_send_ms"]
+    sent, = [fields for (_, name), fields in traces if name == "agent.response.sent"]
+    timing = sent["delta_timing"]
+    assert timing["origin_unix_us"] > 0
+    assert len(timing["ready_us"]) == len(timing["sent_us"]) == len(
+        sent["agent_response"].get("events", [])
+    )
+    assert bool(timing["sent_us"]) == stream
+    assert all(0 <= a <= b for a, b in zip(timing["ready_us"], timing["sent_us"]))
 
 
 @pytest.mark.parametrize("stream", [False, True])

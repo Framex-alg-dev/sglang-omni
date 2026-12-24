@@ -18,6 +18,7 @@ from sglang_omni.proto import (
     ProfilerStartMessage,
     ProfilerStopMessage,
     ShutdownMessage,
+    StagePayload,
     StreamMessage,
     SubmitMessage,
     parse_message,
@@ -42,12 +43,33 @@ ControlMessage = (
 
 def serialize_message(msg: ControlMessage) -> bytes:
     """Serialize a message to bytes."""
-    return msgpack.packb(msg.to_dict(), use_bin_type=True)
+    wire = msg.to_dict()
+    if isinstance(msg, SubmitMessage) and isinstance(wire["data"], dict):
+        payload = wire["data"]
+        if payload.get("_type") == "StagePayload":
+            request = payload["request"]
+            meta, inputs = request["metadata"], request["inputs"]
+            if (
+                isinstance(meta, dict) and isinstance(inputs, dict)
+                and meta.get("runtime_workload_class") == "committed_reply"
+                and isinstance(inputs.get("audios"), list)
+                and inputs["audios"] is meta.get("audios")
+                and inputs["audios"]
+            ):
+                # Only modify the wire representation, never the caller's request.
+                wire["_shared_reply_audio"] = True
+                wire["data"] = dict(payload, request=dict(
+                    request, metadata={k: v for k, v in meta.items() if k != "audios"}
+                ))
+    return msgpack.packb(wire, use_bin_type=True)
 
 
 def deserialize_message(data: bytes) -> ControlMessage:
     """Deserialize bytes to a message."""
     d = msgpack.unpackb(data, raw=False)
+    if d.get("type") == "submit" and d.pop("_shared_reply_audio", False) is True:
+        request = d["data"]["request"]
+        request["metadata"]["audios"] = list(request["inputs"]["audios"])
     return parse_message(d)
 
 
@@ -91,7 +113,15 @@ class PushSocket:
         if self._socket is None:
             raise RuntimeError("Socket not connected")
         data = serialize_message(msg)
-        await self._socket.send(data)
+        if (
+            len(data) >= 1024 * 1024
+            and isinstance(msg, SubmitMessage)
+            and isinstance(msg.data, StagePayload)
+            and msg.data.request.metadata.get("runtime_workload_class") == "committed_reply"
+        ):
+            await self._socket.send(data, copy=False)
+        else:
+            await self._socket.send(data)
         logger.debug("PUSH sent %s to %s", type(msg).__name__, self.endpoint)
 
     def close(self) -> None:

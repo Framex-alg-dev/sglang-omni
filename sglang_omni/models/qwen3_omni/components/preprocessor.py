@@ -876,6 +876,10 @@ class Qwen3OmniPreprocessor:
         # without a session instance only reuse inside their own request.
         owner = payload.request.metadata.get("session_instance_id") or payload.request_id
         media_owner = payload.request.metadata.get("media_cache_owner") or owner
+        # CPU features were resolved in the original session scope.
+        meta = payload.request.metadata
+        if meta.get("_reply_cold_retry") is True and meta.get("runtime_workload_class") == "committed_reply":
+            media_owner = meta.get("_reply_retry_encoder_owner") or media_owner
         for values in encoder_inputs.values():
             if values.get("cache_key"):
                 values["cache_key"] = _contextualize_cache_key(values["cache_key"], owner=media_owner)

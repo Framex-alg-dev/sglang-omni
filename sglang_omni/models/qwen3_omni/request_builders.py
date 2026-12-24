@@ -10,6 +10,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 from array import array
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -489,6 +490,10 @@ def _select_encoder_inputs(
     stage_inputs = encoder_inputs.get(stage_name)
     if not isinstance(stage_inputs, dict):
         return {}
+    # Local fan-out requires disjoint mutable containers. Keep the read-only
+    # feature tensors by reference; isolate the per-request lists of keys.
+    if stage_name == AUDIO_STAGE and stage_inputs.get("audio_prefix_cache_keys"):
+        return {stage_name: _copy_mutable_containers(stage_inputs)}
     return {stage_name: dict(stage_inputs)}
 
 
@@ -504,7 +509,7 @@ def _project_encoder_input_metadata(
         if cache_key is not None:
             stage_metadata["cache_key"] = cache_key
         if stage_name == AUDIO_STAGE and stage_inputs.get("audio_item_cache_keys"):
-            stage_metadata["audio_item_cache_keys"] = stage_inputs["audio_item_cache_keys"]
+            stage_metadata["audio_item_cache_keys"] = list(stage_inputs["audio_item_cache_keys"])
         if stage_inputs.get("_skip"):
             stage_metadata["_skip"] = True
         elif _is_active_encoder_branch(stage_name, stage_inputs):
@@ -1656,8 +1661,10 @@ def apply_thinker_result(
         eos_id = getattr(getattr(req, "tokenizer", None), "eos_token_id", None)
         cached = getattr(req, "cached_tokens", 0)
         # A complete replay normally leaves just the last prompt token to prefill.
-        if output_ids[0] == eos_id and 0 < cached < len(req.origin_input_ids) - 1:
-            thinker_out["partial_kv_eos"] = True
+        if output_ids[0] == eos_id:
+            thinker_out["first_token_eos"] = True
+            if 0 < cached < len(req.origin_input_ids) - 1:
+                thinker_out["partial_kv_eos"] = True
 
     weight_version = getattr(result, "weight_version", None)
     if weight_version is not None:
@@ -1801,6 +1808,10 @@ def make_thinker_scheduler_adapters(
             request_id=payload.request_id,
             thinker_config=thinker_config,
         )
+        # Override both owner and scoped radix keys after normal request construction.
+        meta = payload.request.metadata or {}
+        if meta.get("_reply_cold_retry") is True and meta.get("runtime_workload_class") == "committed_reply":
+            req_data.req.extra_key = "qwen3-omni-cold-retry:" + uuid.uuid4().hex
         grammar_compiler.attach(req_data.req)
         req_data.stage_payload = payload
         req_data.latency_priority_plan = realtime_latency_priority_plan(payload)
