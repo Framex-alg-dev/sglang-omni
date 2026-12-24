@@ -345,3 +345,33 @@ def test_unstamped_request_is_stamped_and_eventually_released(upstream, clock):
 
     clock.return_value = 200.07  # past the deadline
     assert sched.get_new_batch_prefill() is _UPSTREAM_BATCH
+
+
+def test_action_grouping_holds_only_exclusive_priority_queue(upstream, clock, monkeypatch):
+    from sglang_omni.scheduling.action_batch import ActionBatchPolicy
+
+    monkeypatch.setenv("SGLANG_OMNI_WARM_ACTION_BATCH", "1")
+    monkeypatch.setenv("SGLANG_OMNI_ACTION_GROUPING", "1")
+    monkeypatch.setenv("SGLANG_OMNI_ACTION_SCORE_MAX_INFLIGHT", "4")
+    sched = _StubScheduler(coalesce_requests=0)
+    sched._action_batch_policy = ActionBatchPolicy(
+        SimpleNamespace(tp_size=1, max_running_requests=2)
+    )
+    sched.running_batch = None
+    action = _req(99.999)
+    action._omni_data = SimpleNamespace(
+        latency_priority_plan={"prefill_priority_s": .25},
+        request=SimpleNamespace(metadata=dict(
+            task="action_direct", session_id="s", channel="expression"
+        )),
+    )
+    sched.waiting_queue = [action]
+    assert sched.get_new_batch_prefill() is None
+    upstream.assert_not_called()
+    normal = _req(99.999)
+    sched.waiting_queue.append(normal)
+    assert sched.get_new_batch_prefill() is _UPSTREAM_BATCH
+    assert sched.waiting_queue == [action, normal]
+    sched.waiting_queue = [action]
+    clock.return_value = 100.02
+    assert sched.get_new_batch_prefill() is _UPSTREAM_BATCH
