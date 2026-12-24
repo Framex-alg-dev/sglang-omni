@@ -73,6 +73,7 @@ from sglang_omni.proto.admin import (
     ADMIN_UPDATE_WEIGHTS_FROM_TENSOR,
     ADMIN_WEIGHTS_CHECKER,
 )
+from sglang_omni.scheduling.action_batch import ActionBatchPolicy
 from sglang_omni.scheduling.messages import IncomingMessage, OutgoingMessage
 from sglang_omni.vendor.sglang.server_args import override_server_args
 from sglang_omni.utils.structured_logs import emit_structured_log
@@ -466,6 +467,7 @@ class OmniScheduler:
             0.009 if os.getenv("OMNI_ROUTER_BATCH_WAIT") == "1" and int(server_args.tp_size) == 1
             else 0.0
         )
+        self._action_batch_policy = ActionBatchPolicy(server_args)
         self.prefill_coalesce_requests = int(prefill_coalesce_requests)
         self.prefill_coalesce_wait_s = float(prefill_coalesce_wait_ms) / 1e3
         self.prefill_coalesce_when_idle = bool(prefill_coalesce_when_idle)
@@ -1940,6 +1942,11 @@ class OmniScheduler:
                 )
                 target.append(req)
             if priority:
+                policy = getattr(self, "_action_batch_policy", None)
+                if not other and policy is not None and policy.should_wait(
+                    self.waiting_queue, running_batch, now
+                ):
+                    return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
                 if not other:
                     return _Upstream.get_new_batch_prefill(self, running_batch)
                 self.waiting_queue = priority
@@ -2144,7 +2151,14 @@ class OmniScheduler:
                 waiting_count=len(self.waiting_queue),
             )
         try:
-            return self._run_batch(batch, pp_proxy_tensors)
+            result = self._run_batch(batch, pp_proxy_tensors)
+            policy = getattr(self, "_action_batch_policy", None)
+            if (
+                policy is not None and policy.enabled
+                and forward_mode is not None and forward_mode.is_extend()
+            ):
+                policy.observe(batch.reqs)
+            return result
         except Exception as exc:
             self._handle_batch_failure(batch, exc)
             return _FAILED_BATCH_RESULT
