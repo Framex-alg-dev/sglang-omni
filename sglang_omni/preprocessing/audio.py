@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 import numpy.typing as npt
+import pybase64
 import torch
 
 from .base import MediaIO, _is_url
@@ -78,7 +79,7 @@ def _parse_wav_bytes(data: bytes, source: str = "bytes") -> tuple[np.ndarray, in
 
         if offset + chunk_size > len(data):
             break
-        chunk_data = data[offset : offset + chunk_size]
+        chunk_data = memoryview(data)[offset : offset + chunk_size]
         offset += chunk_size
         if chunk_size % 2 == 1:
             offset += 1
@@ -106,7 +107,8 @@ def _parse_wav_bytes(data: bytes, source: str = "bytes") -> tuple[np.ndarray, in
     elif fmt_tag == 1:  # PCM
         if bits_per_sample == 16:
             audio_i16 = np.frombuffer(data_bytes, dtype="<i2")
-            audio = (audio_i16.astype(np.float32) / 32768.0).astype(np.float32)
+            audio = audio_i16.astype(np.float32)
+            audio /= 32768.0
         elif bits_per_sample == 32:
             audio_i32 = np.frombuffer(data_bytes, dtype="<i4")
             audio = (audio_i32.astype(np.float32) / 2147483648.0).astype(np.float32)
@@ -175,7 +177,12 @@ class AudioMediaIO(MediaIO[tuple[npt.NDArray, float]]):
         data: str,
     ) -> tuple[npt.NDArray, float]:
         """Load audio from base64-encoded data."""
-        return self.load_bytes(base64.b64decode(data))
+        try:
+            raw = pybase64.b64decode(data, validate=True)
+        except (ValueError, TypeError):
+            # Preserve the existing handling of whitespace and malformed input.
+            raw = base64.b64decode(data)
+        return self.load_bytes(raw)
 
     def load_file(self, filepath: Path) -> tuple[npt.NDArray, float]:
         """Load audio from a local file path (WAV, WebM/Opus, MP3, OGG, FLAC, etc.)."""

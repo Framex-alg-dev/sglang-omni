@@ -1048,7 +1048,10 @@
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Prefer the model input format but allow the device's native fallback.
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: { ideal: 1 }, sampleRate: { ideal: 16000 } },
+      });
       state.audioStream = stream;
       await initVisualizer(stream);
 

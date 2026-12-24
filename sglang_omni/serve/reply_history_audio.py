@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import os
 import re
@@ -14,6 +13,7 @@ from dataclasses import dataclass
 from sys import getsizeof
 from typing import Any
 
+import pybase64
 from fastapi import FastAPI
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -125,7 +125,7 @@ class ReplyHistoryAudioCache:
 
         current = reused
         for ref, wav in new.items():
-            uri = _AUDIO_URI_PREFIX + base64.b64encode(wav).decode("ascii")
+            uri = _AUDIO_URI_PREFIX + pybase64.b64encode_as_string(wav)
             memory_bytes = getsizeof(uri)
             current[ref] = _Audio(len(wav), uri, memory_bytes)
             self.used_bytes += memory_bytes

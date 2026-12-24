@@ -750,6 +750,7 @@ def _connect_history_worker(monkeypatch, budget, upstream_factory=_Upstream):
 
     def connect(url, **kwargs):
         if url == "ws://reply/history":
+            assert kwargs["compression"] is None
             return HistorySocket().open()
         assert url == "ws://reply"
         peer = InferenceSocket()

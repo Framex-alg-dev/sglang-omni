@@ -371,6 +371,8 @@ class _Session:
         self._history_socket = await websockets.connect(
             upstream.url.rstrip("/") + "/history",
             additional_headers=headers, proxy=None, close_timeout=1,
+            # Avoid deflating binary WAVs on the internal hop to Reply.
+            compression=None,
         )
         await self._history_socket.send(frame)
         return _json_object(await self._history_socket.recv())

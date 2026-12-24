@@ -353,6 +353,18 @@ Gateway 的 `/ready` 和 v4 `session.ready` 公布 `classifier`、`brain`、`rep
 
 Reply 按历史音频连接保留最近一次引用窗口，每个窗口的 WAV 合计最多 10 MiB。Gateway 首次收到引用时连接 Reply 的 `/v1/chat/completions/realtime/history`，转发引用和新增 WAV。Reply 校验并返回一次性引用，Gateway 通过推理 WebSocket 的 `X-Omni-Reply-History` 请求头传入。Reply 按原顺序还原 `payload.audios`。窗口缺失时 Gateway 在接受推理前返回 `reply.history_audio.miss`，Agent 可在原截止时间内用相同请求 ID 全量补传一次。会话断开后释放窗口，正在推理的音频保留到请求结束。未领取的一次性引用在 30 秒后释放。
 
+Python Agent 可用 [ReplyAudioWindow](../../sglang_omni/client/reply_history.py) 管理上传。每次收到新连接的 `session.ready` 时创建一个窗口，同一连接内复用。每轮按槽位传入完整 WAV 列表，保留原始数据以便补传。上游已能输出 16 kHz 单声道时优先直接发送。其他采样率可交给 Reply 解码。
+
+```python
+from sglang_omni.client.reply_history import ReplyAudioWindow
+
+window = ReplyAudioWindow(ready.get("reply_history_audio_bytes", 0))
+# 每次提交 Reply 时，request 为未设置 payload.audios 的 stage.request。
+ack = await window.submit(request, wavs, exchange, deadline=deadline)
+```
+
+`exchange(frame)` 负责发送一帧并按请求 ID 路由响应，返回本请求的首个 `stage.accepted`、`stage.error` 或 `reply.history_audio.miss`。`deadline` 使用事件循环的绝对时间。窗口仅在接受前明确未命中时自动全量补传一次。接受后的流式消息仍由 Agent 消费，若此时收到 `reply.history_audio.miss`，应结束本次请求并报告错误，避免自动重放或等待 `stage.completed`。窗口上限为零时自动改用内联音频。Gateway 到 Reply 的历史音频连接关闭 WebSocket 压缩，跨机部署时需评估带宽。
+
 先更新 Reply，再更新 Gateway。两个 WebSocket 必须指向同一个 Reply 进程。旧版内联音频仍可使用。Reply 的 `SGLANG_OMNI_REPLY_HISTORY_CACHE_BYTES` 控制进程总预算，默认 64 MiB。沿用 007 Dev 的 128 MiB 时在 Reply 设置为 `134217728`。Gateway 旧变量 `SGLANG_OMNI_GATEWAY_REPLY_HISTORY_CACHE_BYTES=0` 仍可关闭引用能力。预算按 Base64 字符串占用计费，包含窗口和在途请求。空间不足时淘汰最久未用的可回收窗口，仍不足则返回可重试的 `overloaded`。在 Reply 的 `/health/reply-history-audio` 查看上限、占用和淘汰次数。
 
 现有 `uploader` 独立处理 `artifacts/model-io` 的归档，无监听端口。按原角色保留 COS 私有凭据挂载及归档目录。 [COS 部署](../../deploy/MODEL_IO_COS.md) · [CLS 日志接入](../../deploy/cls/README.md)
