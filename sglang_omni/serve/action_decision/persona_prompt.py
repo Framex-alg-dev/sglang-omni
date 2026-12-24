@@ -37,11 +37,15 @@ def _cell(value: str) -> str:
     return value.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n").replace("|", "\\u007c")
 
 
-def _compact_catalog_row(entry: ActionEntry, catalog: ResolvedCatalog, usage: UsageScenarioCatalog) -> str:
+def _compact_catalog_row(
+    entry: ActionEntry,
+    catalog: ResolvedCatalog,
+    usage: UsageScenarioCatalog,
+    by_id: dict[str, ActionEntry],
+) -> str:
     """Render only fields that can change the model's semantic decision."""
     scenario = usage.for_entry(entry, catalog)
     if scenario is not None:
-        by_id = catalog.by_candidate_id
         neighbors = [by_id[candidate_id].label for candidate_id in scenario.confusable_candidate_ids
                      if candidate_id in by_id]
         boundary = "≠" + ("、".join(neighbors) if neighbors else "相似动作")
@@ -98,7 +102,11 @@ def build_persona_system_prompt(
             "[ACTION_CATALOG]",
             "格式：code | 动作名 | 动作定义 | 主动表达场景及排除条件 | 易混边界",
         ))
-        lines.extend(_compact_catalog_row(entry, catalog, usage) for entry in catalog.entries)
+        by_id = catalog.by_candidate_id
+        lines.extend(
+            _compact_catalog_row(entry, catalog, usage, by_id)
+            for entry in catalog.entries
+        )
     else:
         from .expression_prompt import _compact_expression_row
         lines.extend((

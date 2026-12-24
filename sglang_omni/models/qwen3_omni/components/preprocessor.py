@@ -360,6 +360,11 @@ class Qwen3OmniPreprocessor:
         ] = OrderedDict()
         self._action_token_blueprint_limit = 64
         self._action_token_blueprint_invalid_scopes: set[str] = set()
+        # Only validated, static system IDs. Never retain the full prompt's
+        # storage, user messages, media features or per-request cache scopes.
+        self._direct_action_prefixes = StageOutputCache(
+            max_size=64, max_bytes=8 << 20, cache_device="cpu", ttl_seconds=900
+        )
         # Process-local and tied to this loaded checkpoint, never shared on reload.
         cache_mb = int(os.getenv("SGLANG_OMNI_QWEN3_IMAGE_CACHE_MB", "256"))
         self._image_input_cache = StageOutputCache(
@@ -460,6 +465,52 @@ class Qwen3OmniPreprocessor:
                 if keys[idx] and value is not None:
                     self._decoded_audio_cache.put((owner, keys[idx]), value)
         return cached
+
+    def _direct_action_prefix(
+        self,
+        metadata: dict[str, Any],
+        messages: list[dict[str, Any]],
+        prompt_text: str,
+    ) -> tuple[str | None, str]:
+        """Locate the exact system prefix before a standalone Qwen user marker."""
+        if (
+            metadata.get("task") != "action_direct"
+            or metadata.get("channel") not in ("body", "expression")
+            or len(messages) != 2
+            or messages[0]["role"] != "system"
+            or messages[1]["role"] != "user"
+        ):
+            return None, ""
+        system = messages[0]["content"]
+        if (
+            not isinstance(system, str)
+            or "[SESSION_CONTEXT]" in system
+            or "<|" in system
+            or not getattr(self.tokenizer, "is_fast", False)
+            or getattr(self.tokenizer, "split_special_tokens", False)
+        ):
+            return None, ""
+        # A special token that cannot absorb preceding whitespace prevents
+        # BPE merges across the cut even when the next turn's content changes.
+        marker = "<|im_start|>"
+        token_id = self.tokenizer.convert_tokens_to_ids(marker)
+        token = self.tokenizer.added_tokens_decoder.get(token_id)
+        if (
+            token is None
+            or token.content != marker
+            or not token.special
+            or token.lstrip
+            or token.single_word
+        ):
+            return None, ""
+        boundary = self.processor.apply_chat_template(
+            messages[:1], add_generation_prompt=False, tokenize=False
+        )
+        if not boundary or not prompt_text.startswith(boundary + marker + "user\n"):
+            return None, ""
+        digest = hashlib.sha256(boundary.encode()).hexdigest()
+        scope = metadata.get("r14_scope_digest", "")
+        return f"{metadata['channel']}:{scope}:{digest}", boundary
 
     def _action_token_blueprint(
         self,
@@ -685,6 +736,8 @@ class Qwen3OmniPreprocessor:
         images: list[Any],
         input_ids: "torch.Tensor",
         prompt_text: str,
+        direct_boundary: str = "",
+        direct_ids: torch.Tensor | None = None,
     ) -> dict[str, Any] | None:
         """Find the safe reusable boundary for an action-scoring prompt.
 
@@ -782,19 +835,21 @@ class Qwen3OmniPreprocessor:
             self._message_media_count(message, "image")
             for message in boundary_messages
         )
-        boundary_prompt = self.processor.apply_chat_template(
-            boundary_messages,
-            add_generation_prompt=False,
-            tokenize=False,
-        )
-        boundary_inputs = self.processor(
-            text=boundary_prompt,
-            images=images[:boundary_image_count] or None,
-            audio=audios[:boundary_audio_count] or None,
-            add_special_tokens=False,
-            return_tensors="pt",
-        )
-        boundary_ids = boundary_inputs["input_ids"][0]
+        boundary_ids = direct_ids
+        if boundary_ids is None:
+            boundary_prompt = direct_boundary or self.processor.apply_chat_template(
+                boundary_messages,
+                add_generation_prompt=False,
+                tokenize=False,
+            )
+            boundary_inputs = self.processor(
+                text=boundary_prompt,
+                images=images[:boundary_image_count] or None,
+                audio=audios[:boundary_audio_count] or None,
+                add_special_tokens=False,
+                return_tensors="pt",
+            )
+            boundary_ids = boundary_inputs["input_ids"][0]
         boundary_len = int(boundary_ids.numel())
         if boundary_len <= 0 or boundary_len > int(input_ids.numel()):
             return None
@@ -1282,9 +1337,19 @@ class Qwen3OmniPreprocessor:
         if videos_kwargs:
             processor_kwargs["videos_kwargs"] = videos_kwargs
 
-        blueprint_ids, processor_text, blueprint_status = (
-            self._action_token_blueprint(payload, prompt_text)
-        )
+        direct_key, direct_boundary = None, ""
+        if not images and not videos:
+            direct_key, direct_boundary = self._direct_action_prefix(
+                payload.request.metadata, messages_mm, prompt_text
+            )
+        if direct_key is not None:
+            blueprint_ids = self._direct_action_prefixes.get(direct_key)
+            processor_text = prompt_text[len(direct_boundary):]
+            blueprint_status = "hit" if blueprint_ids is not None else "miss"
+        else:
+            blueprint_ids, processor_text, blueprint_status = (
+                self._action_token_blueprint(payload, prompt_text)
+            )
         # A miss uses the official full-prompt path once and validates the
         # boundary. Session prewarm pays that cost; normal turns process only
         # the dynamic state/media/current-input tail.
@@ -1346,9 +1411,13 @@ class Qwen3OmniPreprocessor:
                 [blueprint_ids.to(device=dynamic_ids.device), dynamic_ids], dim=0
             )
             hf_inputs["input_ids"] = input_ids.unsqueeze(0)
-            hf_inputs["attention_mask"] = torch.ones_like(
-                hf_inputs["input_ids"]
-            )
+            mask = hf_inputs.get("attention_mask")
+            if direct_key is not None and mask is not None:
+                hf_inputs["attention_mask"] = torch.cat(
+                    [mask.new_ones((1, blueprint_ids.numel())), mask], dim=1
+                )
+            else:
+                hf_inputs["attention_mask"] = torch.ones_like(hf_inputs["input_ids"])
         elif blueprint_ids is not None:
             full_ids = hf_inputs["input_ids"][0]
             if (
@@ -1545,7 +1614,17 @@ class Qwen3OmniPreprocessor:
             images=images,
             input_ids=input_ids,
             prompt_text=prompt_text,
+            direct_boundary=direct_boundary,
+            direct_ids=blueprint_ids if direct_key is not None else None,
         )
+        if direct_key is not None and not use_blueprint and action_cache_metadata:
+            n = action_cache_metadata["cache_prefix_token_count"]
+            if (
+                n < input_ids.numel()
+                and input_ids[n].item() == self.tokenizer.convert_tokens_to_ids("<|im_start|>")
+                and torch.all(attention_mask[:n] == 1)
+            ):
+                self._direct_action_prefixes.put(direct_key, input_ids[:n].clone())
         return self._finalize_state(
             payload,
             input_ids=input_ids,
