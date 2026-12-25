@@ -4,6 +4,30 @@ GPU4 runs one standalone Qwen3-Omni timeline pipeline on port 18008. Its
 continuous audio/video windows are intentionally isolated from classifier,
 Brain, action and reply inference.
 
+## Event 1115 on Timeline v3
+
+For a dedicated Event 1115 FP8 worker, use
+[`config_gpu4_timeline_1115.example.yaml`](config_gpu4_timeline_1115.example.yaml)
+as the `--config` file. Mount the matching model at `/model` or set
+`model_path` to its local directory. Keep the release manifest, prompt and
+credentials for that model. The tested settings use
+`SGLANG_OMNI_TIMELINE_MODEL_PROTOCOL=direct-1115-v1`, a 10,000 ms window and
+`SGLANG_OMNI_TIMELINE_INFERENCE_INTERVAL_MS=500`.
+
+In this pipeline, preprocessing, Thinker and decoding run in the same process.
+Thinker resets the PyTorch intra-op thread count during startup. The decode
+factory runs afterwards, so `runtime_overrides.decode.cpu_num_threads`
+also sets the CPU budget for video preprocessing. This profile uses eight
+threads per operation in each worker and keeps Thinker's request limit at one.
+
+Size the thread pool against available CPU cores across all replicas. Check
+the startup log for `CPU intra-op threads after decoder initialization`, then
+measure per-session latency and skipped windows with overlapping streams.
+Remove the `decode` override to restore the previous thread policy. Other
+profiles and the systemd unit keep their existing settings.
+
+## Earlier profiles
+
 For the opt-in Partial30 checkpoint-1750 profile with a 1-second cadence, see
 [GPU4_TIMELINE_PARTIAL30.md](GPU4_TIMELINE_PARTIAL30.md). Its integration assets
 do not automatically change or restart an existing service. The setup below

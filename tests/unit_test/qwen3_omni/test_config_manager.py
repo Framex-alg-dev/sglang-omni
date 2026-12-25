@@ -194,6 +194,21 @@ def test_qwen3_omni_mmsu_example_config_uses_text_pipeline() -> None:
     assert thinker_args["server_args_overrides"]["max_running_requests"] == 4
 
 
+def test_event_1115_profile_uses_colocated_cpu_threads() -> None:
+    path = _REPO_ROOT / "deploy" / "config_gpu4_timeline_1115.example.yaml"
+    config = ConfigManager.from_file(str(path)).config
+    decode = _stage(config, "decode")
+    thinker = _stage(config, "thinker")
+
+    # The decode factory applies the process-wide thread budget after Thinker.
+    assert decode.process == thinker.process == _stage(config, "preprocessing").process
+    assert config.stages.index(thinker) < config.stages.index(decode)
+    assert resolve_stage_factory_args(decode, config)["cpu_num_threads"] == 8
+    args = resolve_stage_factory_args(thinker, config)
+    assert args["server_args_overrides"]["max_running_requests"] == 1
+    assert args["thinker_max_seq_len"] == 8192
+
+
 def test_qwen_preprocessing_runtime_video_fps_resolves_to_factory_arg() -> None:
     config = Qwen3OmniSpeechColocatedPipelineConfig(model_path="dummy")
     preprocessing = _stage(config, "preprocessing")

@@ -1,0 +1,35 @@
+config_cls: Qwen3OmniPipelineConfig
+name: event-1115-v1-fp8
+model_path: /model
+runtime_overrides:
+  decode:
+    cpu_num_threads: 8
+  thinker:
+    server_args_overrides:
+      chunked_prefill_size: 8192
+      max_running_requests: 1
+      max_total_tokens: 24576
+      cuda_graph_max_bs: 4
+      disable_radix_cache: false
+      page_size: 1
+  audio_encoder:
+    max_batch_wait_ms: 0
+  image_encoder:
+    max_batch_wait_ms: 0
+stage_overrides:
+  preprocessing:
+    runtime:
+      max_seq_len: 8192
+  image_encoder:
+    runtime:
+      resources:
+        total_gpu_memory_fraction: 0.02
+  audio_encoder:
+    runtime:
+      resources:
+        total_gpu_memory_fraction: 0.02
+  thinker:
+    runtime:
+      max_seq_len: 8192
+      resources:
+        total_gpu_memory_fraction: 0.78
