@@ -488,6 +488,10 @@ async def _run_server(
             resolve_timeline_interval_ms,
         )
         from sglang_omni.serve.timeline_detection.event1115 import EVENT1115_PROTOCOL
+        from sglang_omni.serve.timeline_detection.warmup import (
+            warmup_timeout_from_env,
+            warmup_timeline,
+        )
 
         protocol_env = "SGLANG_OMNI_TIMELINE_MODEL_PROTOCOL"
         protocol = os.environ.get(protocol_env, EVENT1115_PROTOCOL).strip()
@@ -495,6 +499,7 @@ async def _run_server(
             raise ValueError(f"{protocol_env} must be {EVENT1115_PROTOCOL} for Timeline v3")
         interval = os.environ.get("SGLANG_OMNI_TIMELINE_INFERENCE_INTERVAL_MS")
         timeline_window_ms = int(os.environ.get("SGLANG_OMNI_TIMELINE_WINDOW_MS", "10000"))
+        timeline_warmup_timeout = warmup_timeout_from_env()
         timeline_interval_ms = resolve_timeline_interval_ms(
             protocol, int(interval) if interval is not None else None, timeline_window_ms
         )
@@ -724,6 +729,12 @@ async def _run_server(
                 ),
                 token=token,
             )
+            if timeline_warmup_timeout is not None:
+                await warmup_timeline(
+                    client,
+                    model_id=model_name or pipeline_config.name,
+                    timeout_s=timeline_warmup_timeout,
+                )
         elif service_role == "action-decision":
             from sglang_omni.serve.action_decision.service import (
                 ActionDecisionConfig,

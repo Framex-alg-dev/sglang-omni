@@ -26,6 +26,24 @@ measure per-session latency and skipped windows with overlapping streams.
 Remove the `decode` override to restore the previous thread policy. Other
 profiles and the systemd unit keep their existing settings.
 
+### Optional first-window warmup
+
+Set `SGLANG_OMNI_TIMELINE_WARMUP=1` on a dedicated Timeline worker to prefill
+a short private prompt and run the first two audio/video windows against
+that prefix before opening the HTTP listener. The default is off. The worker
+encodes neutral frames at 2 FPS and aligns the packaged warmup WAV to each
+window. The second window includes the first history frame. The worker
+discards the results and requests cache release for the temporary session.
+Normal sessions still validate and prefill their own Agent prompts.
+
+Allow extra startup time in the readiness probe. The inference timeout
+`SGLANG_OMNI_TIMELINE_WARMUP_TIMEOUT_S` covers all three calls. It defaults
+to 30 seconds and must be positive and finite. Input preparation and cleanup
+are outside this timeout. A failed warmup or cache release prevents the
+worker from accepting traffic.
+Check for `[TIMELINE_WARMUP] completed` before the server starts. To roll back,
+unset the flag and restart the worker.
+
 ## Earlier profiles
 
 For the opt-in Partial30 checkpoint-1750 profile with a 1-second cadence, see
