@@ -381,13 +381,20 @@ def load_video_path(
             min_pixels=min_pixels,
             max_pixels=max_pixels,
         )
+    if keep_timeline_frames:
+        # PyAV returns interleaved RGB. Resize contiguous planes and keep the
+        # float32 result instead of converting it to uint8 and back to float.
+        video = video.to(dtype=torch.float32, memory_format=torch.contiguous_format)
     video = tv_f.resize(
         video,
         [resized_height, resized_width],
         interpolation=InterpolationMode.BICUBIC,
         antialias=True,
-    ).float()
-    return video, sample_fps
+    )
+    if keep_timeline_frames:
+        # Match torchvision's uint8 bicubic saturation and rounding exactly.
+        return video.clamp_(0, 255).round_(), sample_fps
+    return video.float(), sample_fps
 
 
 def _read_video_pyav(
@@ -403,8 +410,15 @@ def _read_video_pyav(
         video_fps = float(rate) if rate is not None else 0.0
         if video_fps <= 0:
             raise ValueError("PyAV video stream has no positive frame rate")
+        # Event windows are encoded at a fixed size. Reuse the RGB conversion
+        # context within this one clip, never across requests or worker threads.
+        converter = av.video.reformatter.VideoReformatter() if keep_all_frames else None
         for frame in container.decode(stream):
-            decoded.append(torch.from_numpy(frame.to_ndarray(format="rgb24")))
+            if converter is not None:
+                pixels = converter.reformat(frame, format="rgb24").to_ndarray()
+            else:
+                pixels = frame.to_ndarray(format="rgb24")
+            decoded.append(torch.from_numpy(pixels))
     if not decoded:
         raise ValueError("PyAV video stream contains no frames")
 
