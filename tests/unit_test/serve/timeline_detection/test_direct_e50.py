@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import io
+from collections import OrderedDict
+from dataclasses import replace
 
 import av
 import pytest
@@ -13,6 +15,7 @@ from sglang_omni.serve.timeline_detection.contracts import (
 )
 from sglang_omni.serve.timeline_detection.direct_e50 import (
     DirectE50Profile,
+    VideoFrameCache,
     build_direct_e50_prefill_request,
     build_direct_e50_request,
     encode_hc_video_mp4,
@@ -223,3 +226,76 @@ def test_encoded_hc_video_is_h264_and_preserves_frame_count() -> None:
     request = _request(_window(), video=payload)
     encoded = request.metadata["videos"][0].split(",", 1)[1]
     assert base64.b64decode(encoded) == payload
+
+
+def _assert_cached_encoding(
+    frames: tuple[TimelineMediaChunk, ...],
+    cache: VideoFrameCache,
+) -> bytes:
+    actual = encode_hc_video_mp4(frames, fps=2.0, preset="ultrafast", frame_cache=cache)
+    assert actual == encode_hc_video_mp4(frames, fps=2.0, preset="ultrafast")
+    return actual
+
+
+def test_event_video_reuses_pixels_but_resets_window_timestamps() -> None:
+    frames = tuple(_jpeg(i, i * 500) for i in range(1, 23))
+    cache = OrderedDict()
+    _assert_cached_encoding(frames[:20], cache)
+    shared = cache[(2, 2)]
+    assert shared.format.name == "yuv420p"
+    window = (frames[1], *frames[1:20])
+    video = _assert_cached_encoding(window, cache)
+    assert cache[(2, 2)] is shared
+    with av.open(io.BytesIO(video), mode="r") as container:
+        assert [f.time for f in container.decode(video=0)] == [i / 2 for i in range(20)]
+    _assert_cached_encoding(frames[2:], cache)
+
+
+def test_event_video_keeps_stream_epochs_separate() -> None:
+    cache = OrderedDict()
+    first = _jpeg(1, 500)
+    next_epoch = replace(first, stream_epoch=3, payload=_jpeg(8, 500).payload)
+    assert _assert_cached_encoding((first,), cache) != _assert_cached_encoding(
+        (next_epoch,), cache
+    )
+    assert list(cache) == [(2, 1), (3, 1)]
+
+
+def _sized_jpeg(sequence: int, size: tuple[int, int]) -> TimelineMediaChunk:
+    data = io.BytesIO()
+    with Image.new("RGB", size, (60, 120, 180)) as image:
+        image.paste((240, 40, 15), (7, 13, 151, 177))
+        image.save(data, format="JPEG")
+    return replace(_jpeg(sequence, sequence * 500), payload=data.getvalue())
+
+
+def test_event_video_uses_current_window_size_on_resolution_change() -> None:
+    cache = OrderedDict()
+    a, b = _jpeg(1, 500), _sized_jpeg(2, (480, 320))
+    odd = _sized_jpeg(3, (323, 245))
+    _assert_cached_encoding((a, b), cache)
+    _assert_cached_encoding((b, a), cache)
+    _assert_cached_encoding((odd, b, a), cache)
+    _assert_cached_encoding((a, b, odd), cache)
+    assert (cache[(2, 1)].width, cache[(2, 2)].width) == (320, 480)
+
+
+def test_event_video_bounds_cached_frames_and_evicts_oldest() -> None:
+    cache = OrderedDict()
+    frames = tuple(_jpeg(i, i * 500) for i in range(1, 26))
+    _assert_cached_encoding(frames[:24], cache)
+    _assert_cached_encoding((frames[0], frames[24]), cache)
+    assert len(cache) == 24
+    assert (2, 1) in cache and (2, 2) not in cache
+    _assert_cached_encoding((_sized_jpeg(26, (1290, 722)),), cache)
+    assert (2, 26) not in cache
+
+
+def test_event_video_limits_cached_bytes_for_resized_rgb_frames() -> None:
+    cache = OrderedDict()
+    odd = _sized_jpeg(1, (1025, 600))
+    frames = tuple(replace(odd, sequence=i) for i in range(1, 17))
+    _assert_cached_encoding(frames, cache)
+    capacity = (32 * 1024 * 1024) // (1025 * 600 * 4)
+    assert len(cache) == capacity
+    assert list(cache)[-1] == (2, 16)

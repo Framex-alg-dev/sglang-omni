@@ -148,49 +148,79 @@ def parse_direct_e50_output(
     return normalize_event_ids(tokens)
 
 
+VideoFrameCache = OrderedDict[tuple[int, int], Image.Image | av.VideoFrame]
+
+
+def _even_size(frame: Image.Image | av.VideoFrame) -> tuple[int, int]:
+    return frame.width & ~1, frame.height & ~1
+
+
+def _frame_bytes(frame: Image.Image | av.VideoFrame) -> int:
+    if isinstance(frame, Image.Image):
+        return frame.width * frame.height * 4
+    return sum(plane.buffer_size for plane in frame.planes)
+
+
 def encode_hc_video_mp4(
     frames: tuple[TimelineMediaChunk, ...],
     *,
     fps: float,
     preset: str = "veryfast",
-    frame_cache: OrderedDict[tuple[int, int], Image.Image] | None = None,
+    frame_cache: VideoFrameCache | None = None,
 ) -> bytes:
     """Encode selected right-aligned H+C frames like the evaluated live service."""
 
     if not frames:
         raise ValueError("direct E50 video requires at least one frame")
-    decoded: list[Image.Image] = []
+    decoded: list[Image.Image | av.VideoFrame] = []
     owned: list[Image.Image] = []
+    size = None
     try:
         for item in frames:
             key = (item.stream_epoch, item.sequence)
-            image = frame_cache.get(key) if frame_cache is not None else None
-            if image is None:
+            pixels = frame_cache.get(key) if frame_cache is not None else None
+            # Resizing must start with the original RGB pixels, before chroma subsampling.
+            if (
+                isinstance(pixels, av.VideoFrame)
+                and size is not None
+                and (pixels.width, pixels.height) != size
+            ):
+                pixels = None
+            if pixels is None:
                 with Image.open(io.BytesIO(item.payload)) as source:
-                    image = source.convert("RGB")
-                if frame_cache is None or image.width * image.height > 1280 * 720:
-                    owned.append(image)
+                    pixels = source.convert("RGB")
+                if frame_cache is None or pixels.width * pixels.height > 1280 * 720:
+                    owned.append(pixels)
                 else:
-                    frame_cache[key] = image
+                    # Keep RGB when the source needs a window-dependent resize.
+                    if pixels.size == (size or _even_size(pixels)):
+                        with pixels as image:
+                            pixels = av.VideoFrame.from_image(image).reformat(format="yuv420p")
+                    frame_cache[key] = pixels
             else:
                 frame_cache.move_to_end(key)
-            decoded.append(image)
-        width, height = decoded[0].size
-        width -= width % 2
-        height -= height % 2
-        if width <= 0 or height <= 0:
-            raise ValueError("direct E50 video frame dimensions are invalid")
+            if size is None:
+                size = _even_size(pixels)
+                if not all(size):
+                    raise ValueError("direct E50 video frame dimensions are invalid")
+            decoded.append(pixels)
         output = io.BytesIO()
+        rate = Fraction(round(fps), 1)
         with av.open(output, mode="w", format="mp4") as container:
-            stream = container.add_stream("libx264", rate=Fraction(round(fps), 1))
-            stream.width = width
-            stream.height = height
+            stream = container.add_stream("libx264", rate=rate)
+            stream.width, stream.height = size
             stream.pix_fmt = "yuv420p"
             stream.options = {"crf": "0", "preset": preset}
-            for image in decoded:
-                if image.size != (width, height):
-                    image = image.resize((width, height))
-                frame = av.VideoFrame.from_image(image)
+            for index, pixels in enumerate(decoded):
+                if isinstance(pixels, av.VideoFrame):
+                    # A cached frame can move or occur twice in the current window.
+                    frame = pixels
+                    frame.pts = index
+                    frame.time_base = 1 / rate
+                else:
+                    if pixels.size != size:
+                        pixels = pixels.resize(size)
+                    frame = av.VideoFrame.from_image(pixels)
                 for packet in stream.encode(frame):
                     container.mux(packet)
             for packet in stream.encode():
@@ -200,13 +230,13 @@ def encode_hc_video_mp4(
         for image in owned:
             image.close()
         if frame_cache is not None:
-            # Pillow RGB storage can use four bytes per pixel. Trim after
-            # encoding so an evicted image cannot still belong to this window.
-            bytes_used = sum(image.width * image.height * 4 for image in frame_cache.values())
+            # Trim only after the encoder is done with the window's pixels.
+            bytes_used = sum(_frame_bytes(frame) for frame in frame_cache.values())
             while len(frame_cache) > 24 or bytes_used > 32 * 1024 * 1024:
-                _, image = frame_cache.popitem(last=False)
-                bytes_used -= image.width * image.height * 4
-                image.close()
+                _, frame = frame_cache.popitem(last=False)
+                bytes_used -= _frame_bytes(frame)
+                if isinstance(frame, Image.Image):
+                    frame.close()
 
 
 def build_direct_e50_prefill_request(

@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from framex_event_policy.windows import DetectionWindow, WindowEvent
-from PIL import Image
 
 from sglang_omni.client.types import GenerateRequest
 from sglang_omni.serve.model_io import get_model_io_recorder
@@ -37,6 +36,7 @@ from .contracts import (
 )
 from .direct_e50 import (
     DirectE50Profile,
+    VideoFrameCache,
     build_direct_e50_prefill_request,
     build_direct_e50_request,
     encode_hc_video_mp4,
@@ -216,7 +216,7 @@ class SglangClientTimelineDetectionModel:
             max_buffer_bytes=max_window_bytes,
             window_event_sink=self._artifacts.record_window_event,
         )
-        self._decoded_video_frames: OrderedDict[tuple[int, int], Image.Image] = OrderedDict()
+        self._decoded_video_frames: VideoFrameCache = OrderedDict()
         self._windows: asyncio.Queue[_WindowWork] = asyncio.Queue(maxsize=1)
         self._outputs: asyncio.Queue[_QueuedOutput] = asyncio.Queue(maxsize=1)
         self.output_log_context: RequestLogContext | None = None
