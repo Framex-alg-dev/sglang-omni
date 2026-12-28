@@ -50,10 +50,18 @@ def client():
 
 
 @pytest.mark.asyncio
-async def test_first_two_windows_in_private_session(client, monkeypatch):
+@pytest.mark.parametrize("private_moe", [False, True])
+async def test_warmup_windows_in_private_session(client, monkeypatch, private_moe):
     monkeypatch.delenv("SGLANG_OMNI_TIMELINE_SYSTEM_PROMPT_PATH", raising=False)
+    if private_moe:
+        monkeypatch.setenv("SGLANG_MOE_CONFIG_DIR", "/private-moe")
+        histories = (0, 1, 15)
+    else:
+        monkeypatch.delenv("SGLANG_MOE_CONFIG_DIR", raising=False)
+        histories = (0, 1)
     owners = set()
     for _ in range(2):
+        client.completion.reset_mock()
         await warmup.warmup_timeline(client, model_id="event", timeout_s=2)
         prefix_args, prefix_kwargs = client.prefill_completion_prefix.await_args
         prefix = prefix_args[0]
@@ -63,9 +71,8 @@ async def test_first_two_windows_in_private_session(client, monkeypatch):
         owners.add(owner)
         client.release_session_cache.assert_awaited_with(owner)
         ids = {prefix_kwargs["request_id"]}
-        for history, (args, kwargs) in enumerate(
-            client.completion.await_args_list[-2:]
-        ):
+        assert client.completion.await_count == len(histories)
+        for history, (args, kwargs) in zip(histories, client.completion.await_args_list):
             request = args[0]
             meta = request.metadata
             assert request.model == "event"
@@ -85,8 +92,7 @@ async def test_first_two_windows_in_private_session(client, monkeypatch):
             audio = base64.b64decode(meta["audios"][0].split(",", 1)[1])
             with wave.open(io.BytesIO(audio)) as wav:
                 assert wav.getparams()[:4] == (1, 2, 16000, 8000 * (history + 1))
-        assert len(ids) == 3
-    assert client.completion.await_count == 4
+        assert len(ids) == len(histories) + 1
     assert (
         client.prefill_completion_prefix.await_count
         == client.release_session_cache.await_count
@@ -127,11 +133,15 @@ async def test_failure_settles_request_and_releases_cache(client, failure):
 
 
 @pytest.mark.asyncio
-async def test_second_window_failure_cancels_only_its_request(client):
-    client.completion.side_effect = [None, RuntimeError("second window")]
-    with pytest.raises(RuntimeError, match="second window"):
+@pytest.mark.parametrize("failed_window", [2, 3])
+async def test_window_failure_cancels_only_its_request(client, monkeypatch, failed_window):
+    monkeypatch.setenv("SGLANG_MOE_CONFIG_DIR", "/private-moe")
+    client.completion.side_effect = [None] * (failed_window - 1) + [
+        RuntimeError("window failed")
+    ]
+    with pytest.raises(RuntimeError, match="window failed"):
         await warmup.warmup_timeline(client, model_id="event", timeout_s=2)
-    assert client.completion.await_count == 2
+    assert client.completion.await_count == failed_window
     args, kwargs = client.completion.await_args
     client.abort_and_wait.assert_awaited_once_with(kwargs["request_id"])
     client.release_session_cache.assert_awaited_once_with(

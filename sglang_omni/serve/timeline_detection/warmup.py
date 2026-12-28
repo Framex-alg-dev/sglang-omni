@@ -57,6 +57,9 @@ def _warmup_requests(
     jpeg = io.BytesIO()
     with Image.new("RGB", (320, 240), (96, 96, 96)) as image:
         image.save(jpeg, format="JPEG")
+    # With a private MoE profile the steady-state prefill can use a different
+    # Triton kernel. Exercise it before any live window has a deadline.
+    frame_counts = (2, 3, 17) if os.environ.get("SGLANG_MOE_CONFIG_DIR") else (2, 3)
     frames = tuple(
         TimelineMediaChunk(
             session_id=session_id,
@@ -69,7 +72,7 @@ def _warmup_requests(
             encoding="jpeg",
             payload=jpeg.getvalue(),
         )
-        for i, stamp in enumerate((500, 1000, 1500), 1)
+        for i, stamp in enumerate(range(500, frame_counts[-1] * 500 + 1, 500), 1)
     )
     # No Agent snapshot exists at startup. Use a private, short prompt and
     # leave the validated per-session prefix prefill to normal session startup.
@@ -90,7 +93,8 @@ def _warmup_requests(
     # The second step uses a different video length and prompt extension.
     audio = _AUDIO.read_bytes()
     windows = []
-    for selected in (frames[:2], frames):
+    for count in frame_counts:
+        selected = frames[:count]
         end_ms = selected[-1].start_ms
         window = EventDetectionWindow(
             start_ms=0,
@@ -117,7 +121,7 @@ def _warmup_requests(
             stream_epoch=0,
         )
         if not request.metadata.get("audios"):
-            raise ValueError("Timeline warmup WAV does not cover both windows")
+            raise ValueError("Timeline warmup WAV does not cover all windows")
         windows.append(request)
     return prefix, windows
 
