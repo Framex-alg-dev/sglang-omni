@@ -9,15 +9,18 @@ import logging
 import os
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import av
 import librosa
 import torch
+import xxhash
 from qwen_vl_utils import vision_process as qwen_vision
 from torchvision import io as torchvision_io
 from torchvision.transforms import InterpolationMode
 from torchvision.transforms import functional as tv_f
+
+from sglang_omni.utils.prepared_media_cache import PreparedMediaCache
 
 from .base import MediaIO, _is_url
 from .cache_key import compute_media_cache_key
@@ -28,6 +31,14 @@ logger = logging.getLogger(__name__)
 
 class VideoDecodeError(RuntimeError):
     """Raised when video decoding fails."""
+
+
+class TimelineFrameCache(NamedTuple):
+    """Request-local scope for the worker's bounded cache of resized pixels."""
+
+    cache: PreparedMediaCache
+    owner: str
+    stream_epoch: int
 
 
 class VideoMediaIO(MediaIO[tuple[torch.Tensor, float, Any | None]]):
@@ -44,6 +55,7 @@ class VideoMediaIO(MediaIO[tuple[torch.Tensor, float, Any | None]]):
         image_mode: str = "RGB",
         extract_audio: bool = False,
         audio_target_sr: int = 16000,
+        timeline_cache: TimelineFrameCache | None = None,
         **kwargs,
     ) -> None:
         """Initialize VideoMediaIO.
@@ -57,6 +69,7 @@ class VideoMediaIO(MediaIO[tuple[torch.Tensor, float, Any | None]]):
             image_mode: Target image mode (default: "RGB").
             extract_audio: If True, extract audio from video and return as third element.
             audio_target_sr: Target sample rate for audio extraction (default: 16000).
+            timeline_cache: Optional 1115 session and frame cache.
             **kwargs: Additional arguments (for compatibility with MultiModalResourceConnector).
         """
         super().__init__()
@@ -68,6 +81,7 @@ class VideoMediaIO(MediaIO[tuple[torch.Tensor, float, Any | None]]):
         self.image_mode = image_mode
         self.extract_audio = extract_audio
         self.audio_target_sr = audio_target_sr
+        self.timeline_cache = timeline_cache
         self.kwargs = kwargs
 
     def _load_path(self, filepath: Path) -> tuple[torch.Tensor, float]:
@@ -78,6 +92,7 @@ class VideoMediaIO(MediaIO[tuple[torch.Tensor, float, Any | None]]):
             min_pixels=self.min_pixels,
             max_pixels=self.max_pixels,
             total_pixels=self.total_pixels,
+            timeline_cache=self.timeline_cache,
         )
 
     def load_bytes(self, data: bytes) -> tuple[torch.Tensor, float, Any | None]:
@@ -309,6 +324,8 @@ def load_video_path(
     min_pixels: int | None = None,
     max_pixels: int | None = None,
     total_pixels: int | None = None,
+    *,
+    timeline_cache: TimelineFrameCache | None = None,
 ) -> tuple[torch.Tensor, float]:
     """Load a local video into a torch tensor (T, C, H, W) on CPU."""
     path = Path(path)
@@ -327,7 +344,7 @@ def load_video_path(
     keep_timeline_frames = os.environ.get("SGLANG_OMNI_TIMELINE_MODEL_PROTOCOL") == "direct-1115-v1"
     try:
         if keep_timeline_frames:
-            video, sample_fps = _read_video_pyav(ele, keep_all_frames=True)
+            return _read_timeline_video(ele, timeline_cache)
         elif backend == "torchvision" and not callable(
             getattr(torchvision_io, "read_video", None)
         ):
@@ -355,6 +372,13 @@ def load_video_path(
                 f"{fallback_exc}"
             ) from fallback_exc
     nframes, _, height, width = video.shape
+    size = _video_resize_size(ele, nframes, height, width)
+    return _resize_frames(video, size).float(), sample_fps
+
+
+def _video_resize_size(
+    ele: dict[str, Any], nframes: int, height: int, width: int
+) -> tuple[int, int]:
     min_pixels = ele.get("min_pixels", qwen_vision.VIDEO_MIN_PIXELS)
     total_pixels = ele.get("total_pixels", qwen_vision.VIDEO_TOTAL_PIXELS)
     max_pixels = max(
@@ -381,25 +405,87 @@ def load_video_path(
             min_pixels=min_pixels,
             max_pixels=max_pixels,
         )
-    if keep_timeline_frames:
-        # PyAV returns interleaved RGB. Resize contiguous planes and keep the
-        # float32 result instead of converting it to uint8 and back to float.
-        video = video.to(dtype=torch.float32, memory_format=torch.contiguous_format)
-    video = tv_f.resize(
-        video,
-        [resized_height, resized_width],
-        interpolation=InterpolationMode.BICUBIC,
-        antialias=True,
+    return resized_height, resized_width
+
+
+def _resize_frames(video: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+    return tv_f.resize(
+        video, list(size), interpolation=InterpolationMode.BICUBIC, antialias=True
     )
-    if keep_timeline_frames:
-        # Match torchvision's uint8 bicubic saturation and rounding exactly.
-        return video.clamp_(0, 255).round_(), sample_fps
-    return video.float(), sample_fps
 
 
-def _read_video_pyav(
-    ele: dict[str, Any], *, keep_all_frames: bool = False
+def _resize_timeline_frames(
+    frames: list[av.VideoFrame], size: tuple[int, int]
+) -> torch.Tensor:
+    converter = av.video.reformatter.VideoReformatter()
+    video = torch.stack(
+        [
+            torch.from_numpy(converter.reformat(frame, format="rgb24").to_ndarray())
+            for frame in frames
+        ]
+    ).permute(0, 3, 1, 2)
+    video = video.to(dtype=torch.float32, memory_format=torch.contiguous_format)
+    # Match torchvision's uint8 bicubic saturation and rounding exactly.
+    return _resize_frames(video, size).clamp_(0, 255).round_()
+
+
+def _read_timeline_video(
+    ele: dict[str, Any], timeline_cache: TimelineFrameCache | None
 ) -> tuple[torch.Tensor, float]:
+    """Validate a complete 1115 window before reusing any resized pixels."""
+    with av.open(str(ele["video"]), mode="r") as container:
+        stream = container.streams.video[0]
+        rate = float(stream.average_rate or stream.base_rate or 0)
+        frames = []
+        for frame in container.decode(stream):
+            frames.append(frame)
+            if len(frames) > 20:
+                break
+    if not 2 <= len(frames) <= 20 or abs(rate - 2.0) > 0.01:
+        raise ValueError("1115_v1 expects an already sampled 2 FPS window of 2–20 frames")
+
+    height, width = frames[0].height, frames[0].width
+    size = _video_resize_size(ele, len(frames), height, width)
+    if (
+        timeline_cache is None
+        or height % 2
+        or width % 2
+        or any(
+            f.format.name != "yuv420p" or (f.height, f.width) != (height, width)
+            for f in frames
+        )
+    ):
+        return _resize_timeline_frames(frames, size), rate
+
+    cache, owner, stream_epoch = timeline_cache
+    # Frame positions shift at each tick. PyAV's planar array excludes decoder
+    # padding. Include both geometry and color metadata in the content key.
+    keys = [
+        (
+            owner,
+            stream_epoch,
+            height,
+            width,
+            size,
+            f.colorspace,
+            f.color_range,
+            xxhash.xxh3_128_digest(f.to_ndarray(format="yuv420p")),
+        )
+        for f in frames
+    ]
+    pixels = [cache.get(key) for key in keys]
+    missing = [i for i, value in enumerate(pixels) if value is None]
+    if missing:
+        resized = _resize_timeline_frames([frames[i] for i in missing], size)
+        for i, value in zip(missing, resized, strict=True):
+            # Allocate one compact, independent buffer per frame. Never retain
+            # a view into a full float32 window or hand cached storage to HF.
+            pixels[i] = value.to(torch.uint8)
+            cache.put(keys[i], pixels[i])
+    return torch.stack(pixels).float(), rate
+
+
+def _read_video_pyav(ele: dict[str, Any]) -> tuple[torch.Tensor, float]:
     """Decode through PyAV with qwen-vl-utils-compatible frame sampling."""
 
     path = str(ele["video"])
@@ -410,23 +496,12 @@ def _read_video_pyav(
         video_fps = float(rate) if rate is not None else 0.0
         if video_fps <= 0:
             raise ValueError("PyAV video stream has no positive frame rate")
-        # Event windows are encoded at a fixed size. Reuse the RGB conversion
-        # context within this one clip, never across requests or worker threads.
-        converter = av.video.reformatter.VideoReformatter() if keep_all_frames else None
         for frame in container.decode(stream):
-            if converter is not None:
-                pixels = converter.reformat(frame, format="rgb24").to_ndarray()
-            else:
-                pixels = frame.to_ndarray(format="rgb24")
-            decoded.append(torch.from_numpy(pixels))
+            decoded.append(torch.from_numpy(frame.to_ndarray(format="rgb24")))
     if not decoded:
         raise ValueError("PyAV video stream contains no frames")
 
     total_frames = len(decoded)
-    if keep_all_frames:
-        if not 2 <= total_frames <= 20 or abs(video_fps - 2.0) > 0.01:
-            raise ValueError("1115_v1 expects an already sampled 2 FPS window of 2–20 frames")
-        return torch.stack(decoded).permute(0, 3, 1, 2), video_fps
     start_frame, end_frame, selected_range = qwen_vision.calculate_video_frame_range(
         ele,
         total_frames,

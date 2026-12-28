@@ -41,6 +41,8 @@ from sglang_omni.preprocessing import (
     ensure_image_list_async,
     ensure_video_list_async,
 )
+from sglang_omni.preprocessing.resource_connector import MultiModalResourceConnector
+from sglang_omni.preprocessing.video import TimelineFrameCache
 from sglang_omni.profiler.event_recorder import emit as _emit_event
 from sglang_omni.proto import StagePayload
 from sglang_omni.scheduling.stage_cache import StageOutputCache
@@ -349,6 +351,17 @@ class Qwen3OmniPreprocessor:
         # media/history. Keep only a small, one-shot cache of the prepared
         # media objects so child preprocessing does not decode them again.
         self._action_context_cache = PreparedMediaCache()
+        # Entries expire from insertion. Cover a 10 s window plus scheduling jitter.
+        self._timeline_frames = (
+            PreparedMediaCache(
+                max_entries=128,
+                max_bytes=64 << 20,
+                per_session_bytes=16 << 20,
+                ttl_seconds=15,
+            )
+            if os.environ.get("SGLANG_OMNI_TIMELINE_MODEL_PROTOCOL") == "direct-1115-v1"
+            else None
+        )
         self._decoded_audio_cache = PreparedMediaCache(
             max_entries=2048,
             max_bytes=256 << 20,
@@ -429,8 +442,33 @@ class Qwen3OmniPreprocessor:
         self._image_input_cache.release_owner(owner)
         self._action_context_cache.release_session(owner)
         self._decoded_audio_cache.release_session(owner)
+        if getattr(self, "_timeline_frames", None) is not None:
+            self._timeline_frames.release_session(owner)
         if hasattr(self, "_cached_audio_features"):
             self._cached_audio_features.release_session(owner)
+
+    def _timeline_video_connector(
+        self, videos: Any, metadata: dict[str, Any]
+    ) -> MultiModalResourceConnector | None:
+        cache = getattr(self, "_timeline_frames", None)
+        owner = metadata.get("session_instance_id")
+        epoch = metadata.get("stream_epoch", 0)
+        if (
+            cache is None
+            or not isinstance(epoch, int)
+            or not isinstance(owner, str)
+            or not owner
+            or metadata.get("task") != "timeline_detection"
+            or not isinstance(videos, list)
+            or len(videos) != 1
+            or not isinstance(videos[0], str)
+            or not videos[0].startswith("data:video/mp4;base64,")
+        ):
+            return None
+        scope = TimelineFrameCache(cache, owner, epoch)
+        return MultiModalResourceConnector(
+            media_io_kwargs={"video": {"timeline_cache": scope}}
+        )
 
     async def _load_audio_list_cached(
         self,
@@ -1200,6 +1238,9 @@ class Qwen3OmniPreprocessor:
                         min_pixels=resolved_video_min_pixels,
                         max_pixels=resolved_video_max_pixels,
                         total_pixels=resolved_video_total_pixels,
+                        resource_connector=self._timeline_video_connector(
+                            raw_videos, payload.request.metadata
+                        ),
                         extract_audio=extract_audio_from_video_flag,
                         audio_target_sr=audio_target_sr,
                     ),
