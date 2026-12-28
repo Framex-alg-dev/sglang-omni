@@ -126,3 +126,47 @@ def test_large_uint8_pack_preserves_channels_and_rounding(
     for key in expected:
         assert torch.equal(actual[key], expected[key])
     assert torch.equal(values, original)
+
+
+@pytest.mark.parametrize("grouping", [None, False, True])
+@pytest.mark.parametrize("count", [2, 5, 6])
+def test_reply_frame_sequence_matches_hf(monkeypatch, grouping, count):
+    monkeypatch.setenv("SGLANG_OMNI_SERVICE_ROLE", "reply")
+    opts = dict(
+        patch_size=16,
+        temporal_patch_size=2,
+        merge_size=2,
+        min_pixels=1024,
+        max_pixels=512 * 1024,
+    )
+    base, fast = Qwen2VLImageProcessor(**opts), Qwen2VLImageProcessor(**opts)
+    assert optimize_image_processor(fast)
+    rng = np.random.default_rng(66)
+    frames = [
+        Image.fromarray(rng.integers(0, 256, (405, 720, 3), dtype=np.uint8))
+        for _ in range(count)
+    ]
+    for inputs in (frames, frames[::-1], frames[:-1] + frames[:1]):
+        kwargs = dict(images=inputs, disable_grouping=grouping, return_tensors="pt")
+        expected = base(**kwargs)
+        actual = fast(**kwargs)
+        for key in expected:
+            assert torch.equal(actual[key], expected[key])
+
+
+def test_reply_batch_uses_fast_path_only_for_uniform_frames(monkeypatch):
+    from unittest.mock import patch
+
+    _, fast = processors()
+    frame = Image.new("RGB", (160, 128))
+    with patch.object(
+        Qwen2VLImageProcessor, "_preprocess", wraps=Qwen2VLImageProcessor._preprocess
+    ) as fallback:
+        monkeypatch.setenv("SGLANG_OMNI_SERVICE_ROLE", "reply")
+        fast(images=[frame] * 5, return_tensors="pt")
+        fallback.assert_not_called()
+        fast(images=[frame, frame.resize((96, 96))], return_tensors="pt")
+        fast(images=[frame] * 6, return_tensors="pt")
+        monkeypatch.setenv("SGLANG_OMNI_SERVICE_ROLE", "action")
+        fast(images=[frame] * 5, return_tensors="pt")
+        assert fallback.call_count == 3

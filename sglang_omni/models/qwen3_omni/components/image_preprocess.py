@@ -77,10 +77,19 @@ def _preprocess(
     return_tensors,
     **kwargs,
 ):
-    # Only optimize the common single-image CPU uint8 path. Preserve upstream behavior
-    # (including gradients and storage semantics) for float/GPU/unusual inputs.
+    # Keep the HF path for heterogeneous inputs. A Reply frame sequence
+    # has one shape and can be packed in presentation order without a
+    # second grouping pass or concatenating the large FP32 outputs.
+    sequence = (
+        2 <= len(images) <= 5
+        and os.environ.get("SGLANG_OMNI_SERVICE_ROLE") == "reply"
+        and all(im.shape == images[0].shape for im in images)
+        and images[0].ndim == 3
+        and images[0].shape[0] == 3
+        and return_tensors == "pt"
+    )
     if (
-        len(images) != 1
+        (len(images) != 1 and not sequence)
         or not do_normalize
         or any(
             image.device.type != "cpu" or image.dtype != torch.uint8 for image in images
@@ -118,12 +127,26 @@ def _preprocess(
                 min_pixels=size.shortest_edge,
                 max_pixels=size.longest_edge,
             )
-            batch = _resize_image(self, batch, height, width, resample)
+            if sequence:
+                # Match the upstream resize even for large AVX512 inputs.
+                batch = self.resize(
+                    image=batch,
+                    size=hf.SizeDict(height=height, width=width),
+                    resample=resample,
+                )
+            else:
+                batch = _resize_image(self, batch, height, width, resample)
         resized[shape] = batch
     images = hf.reorder_images(resized, indices)
-    grouped, indices = hf.group_images_by_shape(
-        images, disable_grouping=disable_grouping
-    )
+    if sequence:
+        # Retain the original grouping policy for resize. Only the
+        # elementwise normalization and patch rearrangement are batched.
+        frame_shape = images[0].shape
+        grouped = {frame_shape: torch.stack(images)}
+    else:
+        grouped, indices = hf.group_images_by_shape(
+            images, disable_grouping=disable_grouping
+        )
     processed, grids = {}, {}
     for shape, batch in grouped.items():
         height, width = batch.shape[-2:]
@@ -191,6 +214,14 @@ def _preprocess(
             # the previous normalize-then-pack path for these images.
             processed[shape] = packed
         grids[shape] = [[1, grid_h, grid_w]] * batch_size
+    if sequence:
+        return hf.BatchFeature(
+            data={
+                "pixel_values": processed[frame_shape].flatten(0, 1),
+                "image_grid_thw": torch.tensor(grids[frame_shape], dtype=torch.long),
+            },
+            tensor_type=return_tensors,
+        )
     outputs = hf.reorder_images(processed, indices)
     # The normalized/packed tensor already owns private storage. torch.cat on
     # one image otherwise copies the entire (often ~148 MB) output again.
