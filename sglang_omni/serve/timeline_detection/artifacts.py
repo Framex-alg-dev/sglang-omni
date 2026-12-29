@@ -11,7 +11,7 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import Full, Queue
@@ -195,7 +195,6 @@ class TimelineArtifactRecorder:
         audio_wav: bytes | None,
         result: dict[str, Any],
     ) -> None:
-        self._ensure_session_dir()
         self._write_model_input(
             call_dir,
             stream_epoch,
@@ -378,16 +377,17 @@ class TimelineArtifactRecorder:
     def _ensure_session_dir(self) -> None:
         assert self._root is not None
         assert self._session_dir is not None
-        if self._session_dir.exists():
+        # A failed metadata write can leave an empty directory behind.
+        session_file = self._session_dir / "session.json"
+        if session_file.is_file():
             return
-        self._root.mkdir(parents=True, exist_ok=True)
-        self._session_dir.mkdir(parents=True, exist_ok=False)
+        self._session_dir.mkdir(parents=True, exist_ok=True)
         _atomic_json(
-            self._session_dir / "session.json",
+            session_file,
             {
                 "schema_version": "timeline-artifacts.v1",
                 "created_at": _now(),
-                "session": asdict(self._start),
+                "session": _session_record(self._start),
                 "model_version": self._model_version,
                 "prompt_version": self._prompt_version,
                 "retention_max_bytes": self._max_bytes,
@@ -420,6 +420,16 @@ class TimelineArtifactRecorder:
             _remove_tree(item)
             total -= size
             logger.info("pruned timeline artifact session path=%s bytes=%s", item, size)
+
+
+def _session_record(start: TimelineSessionStart) -> dict[str, Any]:
+    snapshot = start.prompt_snapshot
+    if snapshot is not None:
+        # asdict deep-copies leaves. Materialize the read-only checksum map
+        # only for this record, keeping the live prompt snapshot immutable.
+        snapshot = replace(snapshot, item_sha256=dict(snapshot.item_sha256))
+        start = replace(start, prompt_snapshot=snapshot)
+    return asdict(start)
 
 
 def _request_record(
