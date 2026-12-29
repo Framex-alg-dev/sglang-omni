@@ -867,6 +867,18 @@ def build_sglang_thinker_request(
             )
 
             public_end, session_end = scope_boundaries
+            if (
+                public_end
+                and os.environ.get("SGLANG_OMNI_ACTION_STABLE_PAIRS") == "1"
+                and ":r14:" in prompt_cache["scope_family"]
+            ):
+                # A release can serve several personas and catalogs. Include
+                # the verified system tokens in the scheduler's warm hint.
+                # Actual KV ownership is still decided by PrefixScopes below.
+                req._omni_action_prefix_end = public_end
+                req._omni_action_prefix_hash = xxhash.xxh3_64(
+                    array("q", input_ids_list[:public_end])
+                ).intdigest()
             req.extra_key = PrefixScopes(
                 family=prompt_cache["scope_family"],
                 public_end=public_end,

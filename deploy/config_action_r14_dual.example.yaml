@@ -1,0 +1,30 @@
+config_cls: Qwen3OmniPipelineConfig
+name: c666-r14-mia-retblend-50-native-fp8
+model_path: /model
+runtime_overrides:
+  thinker:
+    server_args_overrides:
+      chunked_prefill_size: 8192
+      max_running_requests: 4
+      disable_radix_cache: false
+  audio_encoder:
+    max_batch_wait_ms: 0
+  image_encoder:
+    max_batch_wait_ms: 0
+stage_overrides:
+  preprocessing:
+    runtime:
+      max_seq_len: 32768
+  image_encoder:
+    runtime:
+      resources:
+        total_gpu_memory_fraction: 0.035
+  audio_encoder:
+    runtime:
+      resources:
+        total_gpu_memory_fraction: 0.035
+  thinker:
+    runtime:
+      max_seq_len: 32768
+      resources:
+        total_gpu_memory_fraction: 0.78

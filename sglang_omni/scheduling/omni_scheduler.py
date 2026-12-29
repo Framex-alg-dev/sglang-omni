@@ -1924,6 +1924,23 @@ class OmniScheduler:
         return plan.batch_to_run
 
     def get_new_batch_prefill(self, running_batch):
+        policy = getattr(self, "_action_batch_policy", None)
+        if policy is not None and policy.stable_pairs:
+            selected = policy.select_pair(
+                self.waiting_queue, self.chunked_req, running_batch, time.perf_counter()
+            )
+            if selected is not None:
+                if not selected and self.chunked_req is None:
+                    return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
+                queue = self.waiting_queue
+                self.waiting_queue = [queue[i] for i in selected]
+                try:
+                    return self._action_prefill(running_batch)
+                finally:
+                    self.waiting_queue.extend(
+                        req for i, req in enumerate(queue) if i not in selected
+                    )
+
         # Realtime intent and post-route visual probes get a short, hard-bounded
         # admission advantage.  This changes execution order only; after the
         # window expires they rejoin the normal queue unchanged.
@@ -1942,7 +1959,6 @@ class OmniScheduler:
                 )
                 target.append(req)
             if priority:
-                policy = getattr(self, "_action_batch_policy", None)
                 if not other and policy is not None and policy.should_wait(
                     self.waiting_queue, running_batch, now
                 ):
@@ -2119,6 +2135,22 @@ class OmniScheduler:
             )
         return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
 
+    def _action_prefill(self, running_batch):
+        """End cold chunks at the verified public boundary before computing private tokens."""
+        limit = self.chunked_prefill_size
+        req = self.chunked_req
+        if req is None and len(self.waiting_queue) == 1:
+            req = self.waiting_queue[0]
+        boundary = getattr(req, "_omni_action_prefix_end", 0)
+        try:
+            if boundary and limit and self.page_size == 1:
+                done = len(req.prefix_indices) if self.chunked_req is not None else 0
+                if done < boundary:
+                    self.chunked_prefill_size = min(limit, boundary - done)
+            return _Upstream.get_new_batch_prefill(self, running_batch)
+        finally:
+            self.chunked_prefill_size = limit
+
     def run_batch(self, batch, pp_proxy_tensors=None):
         forward_mode = getattr(batch, "forward_mode", None)
         if forward_mode is not None and forward_mode.is_extend() and os.environ.get("SGLANG_OMNI_LOG_GPU_BATCH_MEMBERS", "1") != "0":
@@ -2157,7 +2189,9 @@ class OmniScheduler:
                 policy is not None and policy.enabled
                 and forward_mode is not None and forward_mode.is_extend()
             ):
-                policy.observe(batch.reqs)
+                policy.observe(
+                    batch.reqs, chunked=self.chunked_req if policy.stable_pairs else None
+                )
             return result
         except Exception as exc:
             self._handle_batch_failure(batch, exc)

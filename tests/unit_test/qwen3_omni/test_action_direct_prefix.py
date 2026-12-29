@@ -138,3 +138,33 @@ async def test_context_limit_includes_cached_system(pre):
     pre.max_seq_len = prompt["input_ids"].numel()
     with pytest.raises(ValueError, match="context length"):
         await _run(pre, user="longer")
+
+
+async def test_stable_pair_hint_tracks_only_verified_r14_system_tokens(pre, monkeypatch):
+    from sglang_omni.models.qwen3_omni.request_builders import (
+        build_sglang_thinker_request,
+    )
+
+    def build(prompt):
+        return build_sglang_thinker_request(
+            SimpleNamespace(prompt=prompt, thinker_inputs={}),
+            params={"max_new_tokens": 2},
+            tokenizer=pre.tokenizer,
+            vocab_size=65536,
+            request_id="test",
+        ).req
+
+    monkeypatch.delenv("SGLANG_OMNI_ACTION_STABLE_PAIRS", raising=False)
+    prompt, _ = await _run(pre, r14_scope_digest="release")
+    original = build(prompt)
+    assert not hasattr(original, "_omni_action_prefix_hash")
+    monkeypatch.setenv("SGLANG_OMNI_ACTION_STABLE_PAIRS", "1")
+    first = build(prompt)
+    assert first.extra_key == original.extra_key
+    assert first._omni_action_prefix_end == prompt["action_scoring_cache"]["public_prefix_token_count"]
+    user, _ = await _run(pre, user="other", r14_scope_digest="release")
+    persona, _ = await _run(pre, system="persona", r14_scope_digest="release")
+    assert build(user)._omni_action_prefix_hash == first._omni_action_prefix_hash
+    assert build(persona)._omni_action_prefix_hash != first._omni_action_prefix_hash
+    legacy, _ = await _run(pre)
+    assert not hasattr(build(legacy), "_omni_action_prefix_hash")

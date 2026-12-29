@@ -36,6 +36,8 @@ def _req(enqueue_t: float | None):
 class _StubScheduler:
     """The attribute surface get_new_batch_prefill touches."""
 
+    _action_prefill = OmniScheduler._action_prefill
+
     def __init__(
         self,
         *,
@@ -78,6 +80,109 @@ def test_disabled_gate_passes_through(upstream):
     sched = _StubScheduler(coalesce_requests=0)
     sched.waiting_queue = [_req(0.0)]
     assert sched.get_new_batch_prefill() is _UPSTREAM_BATCH
+
+
+@pytest.fixture()
+def pair_scheduler(monkeypatch):
+    from sglang_omni.scheduling.action_batch import ActionBatchPolicy
+
+    monkeypatch.setenv("SGLANG_OMNI_WARM_ACTION_BATCH", "1")
+    monkeypatch.setenv("SGLANG_OMNI_ACTION_STABLE_PAIRS", "1")
+    sched = _StubScheduler(coalesce_requests=0)
+    sched.chunked_prefill_size = 8192
+    sched.page_size = 1
+    sched.running_batch = None
+    sched._action_batch_policy = ActionBatchPolicy(
+        SimpleNamespace(tp_size=1, max_running_requests=4)
+    )
+    return sched
+
+
+def _action_req(sid, channel):
+    r = _req(99.999)
+    r.output_ids = []
+    r._omni_action_prefix_end = 26005 if channel == "body" else 2371
+    r._omni_action_prefix_hash = 101
+    r._omni_data = SimpleNamespace(
+        request=SimpleNamespace(metadata=dict(
+            task="action_direct", session_id=sid, channel=channel,
+            r14_scope_digest=channel, logical_request_id="point", turn_id="turn",
+        ))
+    )
+    return r
+
+
+def test_selects_only_matching_session_and_restores_queue(pair_scheduler, upstream, clock):
+    sched = pair_scheduler
+    body, expr = _action_req("a", "body"), _action_req("a", "expression")
+    pending = [_action_req("b", c) for c in ("body", "expression")]
+    sched.waiting_queue = [expr, pending[0], body, pending[1]]
+    sched._action_batch_policy.observe(sched.waiting_queue)
+
+    def select(owner, running):
+        assert owner.waiting_queue == [body, expr]
+        owner.waiting_queue = []
+        return NextBatchPlan(batch_to_run=_UPSTREAM_BATCH, running_batch=running)
+
+    upstream.side_effect = select
+    assert sched.get_new_batch_prefill() is _UPSTREAM_BATCH
+    assert sched.waiting_queue == pending
+
+
+def test_chunked_action_finishes_public_prefix_alone(pair_scheduler, upstream):
+    sched = pair_scheduler
+    body = _action_req("a", "body")
+    body.prefix_indices = range(24576)
+    sched.chunked_req = body
+    waiting = _action_req("a", "expression")
+    sched.waiting_queue = [waiting]
+
+    def check(owner, running):
+        assert not owner.waiting_queue
+        assert owner.chunked_prefill_size == 26005 - 24576
+        raise RuntimeError("prefill failed")
+
+    upstream.side_effect = check
+    with pytest.raises(RuntimeError, match="prefill failed"):
+        sched.get_new_batch_prefill()
+    assert sched.waiting_queue == [waiting]
+    assert sched.chunked_prefill_size == 8192
+
+
+@pytest.mark.parametrize("cached", [None, 2371])
+def test_expression_boundary_and_private_tail(pair_scheduler, upstream, cached):
+    sched = pair_scheduler
+    expr = _action_req("a", "expression")
+    body = _action_req("b", "body")
+    if cached is None:
+        sched.waiting_queue = [expr, body]
+    else:
+        expr.prefix_indices = range(cached)
+        sched.chunked_req = expr
+        sched.waiting_queue = [body]
+
+    def select(owner, running):
+        assert owner.waiting_queue == ([expr] if cached is None else [])
+        assert owner.chunked_prefill_size == (2371 if cached is None else 8192)
+        owner.waiting_queue = []
+        return NextBatchPlan(batch_to_run=_UPSTREAM_BATCH, running_batch=running)
+
+    upstream.side_effect = select
+    assert sched.get_new_batch_prefill() is _UPSTREAM_BATCH
+    assert sched.waiting_queue == [body]
+    assert sched.chunked_prefill_size == 8192
+
+
+def test_stable_action_does_not_join_decode(pair_scheduler, upstream):
+    sched = pair_scheduler
+    sched.waiting_queue = [_action_req("a", "expression")]
+    # Async completion can detach the previous request before its final
+    # decode row disappears from the running batch.
+    sched.running_batch = SimpleNamespace(
+        is_empty=lambda: False, reqs=[SimpleNamespace(_omni_data=None)]
+    )
+    assert sched.get_new_batch_prefill() is None
+    upstream.assert_not_called()
 
 
 def test_chunked_prefill_bypasses_gate(upstream):
