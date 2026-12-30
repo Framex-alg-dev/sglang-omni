@@ -76,13 +76,84 @@ class ThinkerModelRunner(ModelRunner):
                 return True
         return False
 
+    @property
+    def _action_graph_enabled(self) -> bool:
+        outer = getattr(self, "_outer_model", None)
+        return getattr(outer, "_action_prefill_graph", False)
+
+    def _can_replay_action_pair(self, forward_batch: Any, schedule_batch: Any) -> bool:
+        """Allow only a warm R14 text pair in an exact full-graph bucket."""
+        if not self._action_graph_enabled:
+            return False
+        reqs = schedule_batch.reqs
+        if len(reqs) != 2 or getattr(schedule_batch, "is_prefill_only", False):
+            return False
+        prefixes = getattr(forward_batch, "extend_prefix_lens_cpu", None)
+        if prefixes is None or len(prefixes) != 2:
+            return False
+
+        from sglang_omni.profiler.decision_timing import request_metadata
+
+        point = None
+        for req, cached, channel in zip(reqs, prefixes, ("body", "expression")):
+            boundary = getattr(req, "_omni_action_prefix_end", 0)
+            if (
+                not boundary
+                or cached < boundary
+                or getattr(req, "_omni_action_prefix_hash", None) is None
+                or getattr(req, "inflight_middle_chunks", 0)
+                or getattr(req, "omni_model_inputs", None) != {"model_inputs": {}}
+            ):
+                return False
+            meta = request_metadata(getattr(req, "_omni_data", None))
+            if (
+                meta.get("task") != "action_direct"
+                or meta.get("channel") != channel
+                or not meta.get("r14_scope_digest")
+            ):
+                return False
+            key = (
+                meta.get("session_id"),
+                meta.get("turn_id"),
+                meta.get("logical_request_id"),
+            )
+            if not all(key) or (point is not None and point != key):
+                return False
+            point = key
+
+        engine = self.tp_worker.model_runner
+        runner = getattr(engine, "prefill_cuda_graph_runner", None)
+        registry = getattr(runner, "buffer_registry", None)
+        has_slot = getattr(registry, "has_slot", None)
+        can_run = getattr(runner, "can_run_graph", None)
+        buckets = getattr(runner, "capture_num_tokens", None) or ()
+        return (
+            getattr(getattr(engine, "server_args", None), "tp_size", None) == 1
+            and getattr(runner, "_is_full_backend", False)
+            and getattr(runner, "_capture_req_slots", 0) == 2
+            and len(forward_batch.input_ids) in buckets
+            and getattr(forward_batch, "mrope_positions", None) is not None
+            and callable(has_slot)
+            and has_slot("input_embeds")
+            and has_slot("mrope_positions")
+            and callable(can_run)
+            and can_run(forward_batch)
+        )
+
     def custom_prefill_forward(self, forward_batch, schedule_batch, requests):
         """Run custom prefill when multimodal embeddings must be injected."""
         if not schedule_batch.forward_mode.is_extend():
             return None
 
+        action_graph = self._can_replay_action_pair(forward_batch, schedule_batch)
         omni_result = self._inject_multimodal_embeds(forward_batch, schedule_batch)
-        if omni_result is not None and omni_result[0] is not None:
+        # A request without any Omni inputs would otherwise be eligible
+        # for native graph dispatch even when the pair checks above failed.
+        if omni_result is None:
+            if self._action_graph_enabled and forward_batch.input_embeds is None:
+                forward_batch.input_embeds = self._embed_tokens(forward_batch.input_ids)
+            return None
+        if omni_result[0] is not None:
             input_embeds, ds_embeds, vis_masks = omni_result
             # Publish ordinary multimodal embeddings through SGLang's
             # ForwardBatch contract so its runner remains the sole owner of
@@ -90,7 +161,12 @@ class ThinkerModelRunner(ModelRunner):
             # deepstack still needs the model-specific forward below because
             # ForwardBatch has no field for those residual embeddings.
             if ds_embeds is None:
-                forward_batch.input_embeds = input_embeds
+                if action_graph:
+                    # SGLang rejects input_embeds at dispatch. Its full graph
+                    # copies live embeddings from the eager outer model call.
+                    forward_batch._omni_action_embeds = input_embeds
+                else:
+                    forward_batch.input_embeds = input_embeds
                 return None
             return self._forward_with_omni_embeds(
                 forward_batch, input_embeds, ds_embeds, vis_masks

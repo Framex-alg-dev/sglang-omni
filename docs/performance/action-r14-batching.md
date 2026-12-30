@@ -28,6 +28,39 @@ on dual-session workers with weights mounted at `/model`. Leave
 legacy policy. The experimental `SGLANG_OMNI_ACTION_BATCH_FOUR` flag has
 been retired.
 
+## Optional prefill CUDA graphs
+
+On a dedicated `SGLANG_OMNI_SERVICE_ROLE=action-decision` worker using
+the settings above, set `SGLANG_OMNI_ACTION_PREFILL_GRAPH=1` before model
+initialization. Use two model slots for this mode. The following settings
+under `runtime_overrides.thinker.server_args_overrides` cover the eight
+total extension lengths in the R14 short-text replay on SGLang 0.5.16.
+
+```yaml
+chunked_prefill_size: 8192
+max_running_requests: 2
+disable_radix_cache: false
+cuda_graph_backend_prefill: full
+cuda_graph_bs_prefill: [119, 121, 123, 125, 127, 129, 131, 133]
+```
+
+The full graph captures the inner text model. The outer wrapper supplies
+each batch's live text embeddings to SGLang at replay and selects the same
+three-axis rotary positions during capture as in eager mode. Skipping the
+embedding step can produce invalid codes or trigger prefix completion.
+
+The fast path checks both rows' verified prefix boundaries, identity,
+order and cache hits. It requires an exact token bucket and two full-graph
+request slots. Single rows, partial prefixes, mixed decisions, media and
+other lengths keep the ordinary embedding path. Recheck bucket coverage,
+token IDs, prefix completions, output codes and memory after changing the
+prompt, catalog, model or runtime. Use a diagnostic run to confirm actual
+graph hits before comparing latency with instrumentation disabled.
+
+To disable prefill replay while keeping stable pairs, unset
+`SGLANG_OMNI_ACTION_PREFILL_GRAPH`, remove both prefill graph settings
+from the YAML and restart the worker.
+
 ## Scheduling
 
 - A fresh session, channel, R14 scope or system token fingerprint triggers

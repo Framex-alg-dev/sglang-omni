@@ -9,6 +9,7 @@ prefill, so this wrapper keeps only the text model and LM head.
 
 from __future__ import annotations
 
+import os
 from typing import Any, Iterable, Optional, Tuple
 
 import torch
@@ -34,6 +35,16 @@ class Qwen3OmniThinkerForCausalLM(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        self._action_prefill_graph = (
+            os.getenv("SGLANG_OMNI_ACTION_PREFILL_GRAPH") == "1"
+            and os.getenv("SGLANG_OMNI_ACTION_STABLE_PAIRS") == "1"
+            and os.getenv("SGLANG_OMNI_WARM_ACTION_BATCH") == "1"
+            and os.getenv("SGLANG_OMNI_SERVICE_ROLE") == "action-decision"
+        )
+        # PrefillCudaGraphRunner captures the inner model directly. Tell it
+        # to use the same three-axis positions as this wrapper's eager path.
+        if self._action_prefill_graph:
+            self.is_mrope_enabled = True
         self.root_config = config
         self.thinker_config = getattr(config, "thinker_config", config)
         self.config = getattr(self.thinker_config, "text_config", self.thinker_config)
@@ -72,6 +83,9 @@ class Qwen3OmniThinkerForCausalLM(nn.Module):
         del get_embedding
         if forward_batch.mrope_positions is not None:
             positions = forward_batch.mrope_positions
+
+        if input_embeds is None and self._action_prefill_graph:
+            input_embeds = getattr(forward_batch, "_omni_action_embeds", None)
 
         hidden_states = self.model(
             input_ids=input_ids,
