@@ -57,9 +57,34 @@ token IDs, prefix completions, output codes and memory after changing the
 prompt, catalog, model or runtime. Use a diagnostic run to confirm actual
 graph hits before comparing latency with instrumentation disabled.
 
-To disable prefill replay while keeping stable pairs, unset
-`SGLANG_OMNI_ACTION_PREFILL_GRAPH`, remove both prefill graph settings
-from the YAML and restart the worker.
+### Optional single-row replay for a new session
+
+A new R14 session starts with one row per channel. If the complete public
+prefix is already in the scoped cache, the worker can replay just the
+remaining text for that row. This preserves the single-row batch shape
+and leaves the scheduler's seen keys and the KV access rules unchanged.
+
+In addition to the two-slot configuration above, set
+`SGLANG_OMNI_ACTION_SINGLE_PREFILL_GRAPH=1` before startup. The following
+list replaces `cuda_graph_bs_prefill` for the short-text replay. The first
+16 sizes cover the observed Body and Expression suffixes for new sessions.
+The remaining eight cover warm pairs.
+
+```yaml
+cuda_graph_bs_prefill: [88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100, 101, 102, 103, 104, 119, 121, 123, 125, 127, 129, 131, 133]
+```
+
+The cached length must equal the verified public prefix boundary. A new
+snapshot still requires processing its public prefix. Partial hits, longer
+private hits, intermediate chunks and media keep the regular single-row
+path. Both modes use the same bucket list, so recheck coverage and outputs
+for both shapes when changing it. Extra buckets cost memory and capture
+time. Measure startup through the first usable response separately.
+
+To keep only warm-pair replay, unset the single-row flag and restore the
+eight original sizes. To disable all prefill replay, unset both graph
+flags and remove both prefill graph settings from the YAML. Restart the
+worker after either change.
 
 ## Scheduling
 

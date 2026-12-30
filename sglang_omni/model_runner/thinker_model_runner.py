@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -35,6 +36,10 @@ class ThinkerModelRunner(ModelRunner):
 
         model = self.model
         self._outer_model = model.thinker
+        self._action_single_graph_enabled = (
+            self._action_graph_enabled
+            and os.getenv("SGLANG_OMNI_ACTION_SINGLE_PREFILL_GRAPH") == "1"
+        )
         self._text_model = self._outer_model.model
         self._embed_tokens = self._text_model.embed_tokens
         self._th_host_bufs = None
@@ -85,30 +90,59 @@ class ThinkerModelRunner(ModelRunner):
         """Allow only a warm R14 text pair in an exact full-graph bucket."""
         if not self._action_graph_enabled:
             return False
+        return self._can_replay_action_rows(forward_batch, schedule_batch, single=False)
+
+    def _can_replay_action_single(
+        self, forward_batch: Any, schedule_batch: Any
+    ) -> bool:
+        """Keep the first private suffix isolated after a public KV hit."""
+        if not getattr(self, "_action_single_graph_enabled", False):
+            return False
+        try:
+            lengths = forward_batch.extend_seq_lens_cpu
+            if len(lengths) != 1 or lengths[0] != len(forward_batch.input_ids):
+                return False
+            return self._can_replay_action_rows(
+                forward_batch, schedule_batch, single=True
+            )
+        except Exception:
+            # Only eligibility is speculative. Never retry a failed model forward.
+            logger.debug("Action single-row graph check failed", exc_info=True)
+            return False
+
+    def _can_replay_action_rows(
+        self, forward_batch: Any, schedule_batch: Any, *, single: bool
+    ) -> bool:
         reqs = schedule_batch.reqs
-        if len(reqs) != 2 or getattr(schedule_batch, "is_prefill_only", False):
+        if len(reqs) != (1 if single else 2) or getattr(
+            schedule_batch, "is_prefill_only", False
+        ):
             return False
         prefixes = getattr(forward_batch, "extend_prefix_lens_cpu", None)
-        if prefixes is None or len(prefixes) != 2:
+        if prefixes is None or len(prefixes) != len(reqs):
             return False
 
         from sglang_omni.profiler.decision_timing import request_metadata
 
         point = None
-        for req, cached, channel in zip(reqs, prefixes, ("body", "expression")):
+        channels = ("body", "expression")
+        for i, (req, cached) in enumerate(zip(reqs, prefixes)):
             boundary = getattr(req, "_omni_action_prefix_end", 0)
             if (
                 not boundary
                 or cached < boundary
+                or (single and (boundary <= 0 or cached != boundary))
                 or getattr(req, "_omni_action_prefix_hash", None) is None
                 or getattr(req, "inflight_middle_chunks", 0)
                 or getattr(req, "omni_model_inputs", None) != {"model_inputs": {}}
             ):
                 return False
             meta = request_metadata(getattr(req, "_omni_data", None))
+            channel = meta.get("channel")
             if (
                 meta.get("task") != "action_direct"
-                or meta.get("channel") != channel
+                or channel not in channels
+                or (not single and channel != channels[i])
                 or not meta.get("r14_scope_digest")
             ):
                 return False
@@ -145,10 +179,13 @@ class ThinkerModelRunner(ModelRunner):
         if not schedule_batch.forward_mode.is_extend():
             return None
 
-        action_graph = self._can_replay_action_pair(forward_batch, schedule_batch)
+        if self._action_graph_enabled and len(schedule_batch.reqs) == 1:
+            action_graph = self._can_replay_action_single(forward_batch, schedule_batch)
+        else:
+            action_graph = self._can_replay_action_pair(forward_batch, schedule_batch)
         omni_result = self._inject_multimodal_embeds(forward_batch, schedule_batch)
         # A request without any Omni inputs would otherwise be eligible
-        # for native graph dispatch even when the pair checks above failed.
+        # for native graph dispatch even when the row checks above failed.
         if omni_result is None:
             if self._action_graph_enabled and forward_batch.input_embeds is None:
                 forward_batch.input_embeds = self._embed_tokens(forward_batch.input_ids)
