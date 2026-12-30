@@ -555,6 +555,12 @@ class ActionDecisionEngine:
         started = time.perf_counter()
         catalog = self.registry.resolve(request)
         use_r14 = r14_audio.selected(request, self.config.model_id, self.config.model_version)
+        # Validate patches even on deterministic paths that skip model generation.
+        patched_prompt = None
+        if request.prompt_snapshot and request.prompt_snapshot.catalog_patch:
+            if not use_r14:
+                raise ValueError("catalog patches require R14")
+            patched_prompt = r14_audio.system_prompt(request, catalog)
         emit_structured_log(
             "action",
             "action_decision_started",
@@ -623,7 +629,7 @@ class ActionDecisionEngine:
             )
 
         if use_r14:
-            system_prompt = r14_audio.system_prompt(request, catalog)
+            system_prompt = patched_prompt or r14_audio.system_prompt(request, catalog)
             content = r14_audio.user_content(request)
         else:
             content = user_message_content(request, catalog)
@@ -1063,6 +1069,9 @@ def create_action_decision_app(
                 "model_version": config.model_version,
                 "catalog_version": engine.registry.catalog_version,
                 "mapping_version": engine.registry.mapping_version,
+                **r14_audio.catalog_capabilities(
+                    config.model_id, config.model_version, engine.registry.mapping_hash
+                ),
                 "runtime": runtime,
             },
             status_code=200 if ready else 503,
@@ -1479,6 +1488,7 @@ def _request_digest(request: ActionDecisionRequest) -> str:
                     "release_id": item.release_id,
                     "bundle_sha256": item.bundle_sha256,
                     "system_prompt_sha256": item.system_prompt_sha256,
+                    **({"catalog_patch": item.catalog_patch} if item.catalog_patch else {}),
                 } if key == "prompt_snapshot" and item is not None
                 else item
             )

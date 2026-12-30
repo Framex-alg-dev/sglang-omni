@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
-from pathlib import Path
 
+from . import catalog_patch
 from .catalog import ResolvedCatalog
 from .contracts import ActionDecisionRequest, DecisionChannel
 from .prompt_text import quoted_text
@@ -74,17 +74,20 @@ def selected(request: ActionDecisionRequest, model_id: str, model_version: str) 
     return True
 
 
-@lru_cache(maxsize=1)
+def catalog_capabilities(model_id: str, model_version: str, mapping_hash: str) -> dict:
+    if (model_id, model_version, mapping_hash) != (_MODEL, _MODEL, _MAPPING):
+        return {}
+    return {"managed_action_catalog": catalog_patch.capabilities()}
+
+
 def _rows() -> dict[str, dict[str, str]]:
-    path = Path(__file__).resolve().parents[2] / "assets" / "action_r14_five_columns.json"
-    return json.loads(path.read_text(encoding="utf-8"))
+    return catalog_patch.asset(catalog_patch.SOURCE)[1]
 
 
-@lru_cache(maxsize=2)
-def _body_rows(mode: str) -> dict[str, str]:
+@lru_cache(maxsize=4)
+def _body_rows(mode: str, usage_asset: str = catalog_patch.DEFAULT_USAGE) -> dict[str, str]:
     """Apply the stage-specific usage column without changing the base catalog."""
-    path = Path(__file__).resolve().parents[2] / "assets" / "action_r14_body_usage.json"
-    usages = json.loads(path.read_text(encoding="utf-8"))[mode]
+    usages = catalog_patch.asset(usage_asset)[1][mode]
     rows = _rows()["body"].copy()
     for code, usage in usages.items():
         if code.startswith("_ctrl") or code not in rows:
@@ -99,11 +102,21 @@ def _body_rows(mode: str) -> dict[str, str]:
 def system_prompt(request: ActionDecisionRequest, catalog: ResolvedCatalog) -> str:
     if catalog.mapping_hash != _MAPPING:
         raise ValueError("R14 audio requires the fixed210 token mapping")
-    # Explicit action_request targets share user_request mode but have no draft edits.
+    patch = request.prompt_snapshot.catalog_patch
+    usage, edits = catalog_patch.DEFAULT_USAGE, {}
+    if patch:
+        if request.requested_action is not None:
+            raise ValueError("explicit insertions do not use catalog patches")
+        usage, edits = catalog_patch.decode(
+            patch, request.channel.value, request.runtime_context["decision_mode"]
+        )
+    # Explicit insertions use the original five columns without stage overrides.
     if request.channel is DecisionChannel.BODY and request.requested_action is None:
-        rows = _body_rows(request.runtime_context["decision_mode"])
+        rows = _body_rows(request.runtime_context["decision_mode"], usage)
     else:
         rows = _rows()[request.channel.value]
+    if edits:
+        rows = catalog_patch.apply(rows, edits)
     tag = "ACTION" if request.channel is DecisionChannel.BODY else "EXPRESSION"
     # Reuse the exact entries (including controls) and ordering of the grammar.
     # Never silently shrink the Agent's candidate list to match the asset.

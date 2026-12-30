@@ -1054,3 +1054,40 @@ def test_action_model_binding_drift_is_logged_without_blocking(monkeypatch) -> N
     assert first["serving_model_id"] == "action-model"
     assert first["suppressed_since_last_report"] == 0
     assert repeated["suppressed_since_last_report"] == 2
+
+
+def test_managed_catalog_health_requires_r14_model_and_fixed_mapping():
+    from dataclasses import replace
+
+    from sglang_omni.serve.action_decision import r14_audio
+
+    config = replace(_config(), model_id=r14_audio._MODEL, model_version=r14_audio._MODEL)
+    app = create_action_decision_app(_FakeClient(), config=config)
+    registry = app.state.action_decision_engine.registry
+    with TestClient(app) as http:
+        headers = {"Authorization": "Bearer secret"}
+        registry.mapping_hash = "old"
+        assert "managed_action_catalog" not in http.get("/health", headers=headers).json()
+        registry.mapping_hash = r14_audio._MAPPING
+        assert http.get("/health").status_code == 404
+        info = http.get("/health", headers=headers).json()["managed_action_catalog"]
+        assert info["contract"] == "r14-scoped-edits-v1"
+        assert info["source"] == "76419ada69de70cf0a0b54d777e3c41027a5c68cb7412eb66d8e604ba58a28bc"
+        assert info["usage"] == "ce76bafaa8eca18b05b0659af848380aa3e5524fc9cf4f345d201deaf41eb8fc"
+        assert info["legacy_max_edits"] == 69
+    assert not r14_audio.catalog_capabilities("other", "other", r14_audio._MAPPING)
+
+
+def test_patch_wire_budget_identity_and_non_r14_rejection():
+    from sglang_omni.serve.action_decision.service import _request_digest
+
+    raw = _raw_action_snapshot()
+    original = _request(DecisionChannel.BODY)
+    snapshot = decode_action_prompt_snapshot(dict(raw, catalog_patch='{"edits":{}}'))
+    patched = _request(DecisionChannel.BODY, prompt_snapshot=snapshot)
+    assert _request_digest(patched) != _request_digest(original)
+    for value in ("", {}, "字" * 21846):
+        with pytest.raises(ValueError):
+            decode_action_prompt_snapshot(dict(raw, catalog_patch=value))
+    with pytest.raises(ValueError, match="require R14"):
+        asyncio.run(ActionDecisionEngine(_FakeClient(), config=_config()).decide(patched))

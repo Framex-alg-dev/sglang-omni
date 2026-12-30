@@ -36,6 +36,7 @@ class ActionPromptSnapshot:
     binding: AgentPromptBinding
     system_prompt: str
     system_prompt_sha256: str
+    catalog_patch: str = ""
 
     @property
     def rules(self) -> Mapping[str, str]:
@@ -87,6 +88,12 @@ def decode_action_prompt_snapshot(
         "system_prompt",
         "system_prompt_sha256",
     }
+    patch = ""
+    if isinstance(raw, dict) and "catalog_patch" in raw:
+        expected.add("catalog_patch")
+        patch = _prompt_text(raw["catalog_patch"], "catalog_patch")
+        if len(patch.encode()) > 65536:
+            raise ValueError("catalog_patch exceeds request budget")
     value = _object_with_exact_keys(raw, expected, "action prompt_snapshot")
     binding = _binding(
         value["binding"],
@@ -105,6 +112,7 @@ def decode_action_prompt_snapshot(
         binding=binding,
         system_prompt=prompt,
         system_prompt_sha256=prompt_sha256,
+        catalog_patch=patch,
     )
 
 
