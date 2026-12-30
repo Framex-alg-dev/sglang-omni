@@ -218,3 +218,97 @@ def test_body_usage_does_not_affect_expression_catalog():
     rows = r14_audio._rows()["expression"]
     rendered = r14_audio.system_prompt(request, _catalog(list(rows)))
     assert rendered.splitlines()[-len(rows):] == list(rows.values())
+
+
+def _patched(request, **overrides):
+    import json
+
+    from sglang_omni.serve.action_decision import catalog_patch
+
+    info = catalog_patch.capabilities()
+    packet = dict(source=info["source"], usage=info["usage"], stage="first",
+                  channel="body", edits={"_g_a": {"2": "patched"}})
+    packet.update(overrides)
+    if packet["usage"] == "legacy":
+        del packet["usage"]
+    snapshot = replace(request.prompt_snapshot, catalog_patch=json.dumps(packet))
+    return replace(request, prompt_snapshot=snapshot)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("channel,code", [("body", "_g_a"), ("expression", "_j_a")])
+@pytest.mark.parametrize("mode,stage,role", [
+    ("user_request", "first", "user_audio"),
+    ("speech_window", "speech", "avatar_speech_audio"),
+])
+def test_catalog_edits_are_scoped_and_do_not_leak(legacy, channel, code, mode, stage, role):
+    from sglang_omni.serve.action_decision import catalog_patch
+
+    request = _request(channel, mode, [role])
+    catalog = _catalog(["_ctrl_a", code])
+    original = r14_audio.system_prompt(request, catalog)
+    usage = "legacy" if legacy else catalog_patch.capabilities()["usage"]
+    untouched = _patched(request, usage=usage, channel=channel, stage=stage,
+                         edits={code: {"1": "unchanged definition"}})
+    baseline = r14_audio.system_prompt(untouched, catalog)
+    for value in ("first call", "another call", "first call"):
+        patched = _patched(request, usage=usage, channel=channel, stage=stage,
+                           edits={code: {"0": value, "1": "definition", "2": "usage", "3": "boundary"}})
+        text = r14_audio.system_prompt(patched, catalog)
+        assert text.splitlines()[-2] == original.splitlines()[-2]
+        assert text.endswith(f"{code} | {value} | definition | usage | boundary")
+        assert r14_audio.system_prompt(untouched, catalog) == baseline
+    assert r14_audio.system_prompt(request, catalog) == original
+
+
+def test_usage_digest_selects_the_exact_asset_even_for_unedited_rows():
+    from sglang_omni.serve.action_decision import catalog_patch
+
+    info = catalog_patch.capabilities()
+    request = _request("body", "user_request", ["user_audio"])
+    catalog = _catalog(["_L_k", "_L_H"])
+    default = r14_audio.system_prompt(request, catalog)
+    managed = r14_audio.system_prompt(_patched(request), catalog)
+    assert managed == r14_audio.system_prompt(_patched(request, usage="legacy"), catalog)
+    assert default == r14_audio.system_prompt(_patched(request, usage=info["default_usage"]), catalog)
+    assert managed != default
+    assert r14_audio._rows()["body"]["_L_k"] in managed
+    assert "用户拜托数字人时" in default
+
+
+def test_large_edit_set_supported_only_on_versioned_protocol():
+    request = _request("body", "user_request", ["user_audio"])
+    codes = [c for c in r14_audio._rows()["body"] if not c.startswith("_ctrl")][:70]
+    edits = {code: {"0": "edited"} for code in codes}
+    catalog = _catalog(codes)
+    for n in (69, 70):
+        subset = dict(list(edits.items())[:n])
+        text = r14_audio.system_prompt(_patched(request, edits=subset), catalog)
+        assert text.count(" | edited | ") == n
+        if n == 69:
+            assert text == r14_audio.system_prompt(_patched(request, usage="legacy", edits=subset), catalog)
+    with pytest.raises(ValueError, match="limit"):
+        r14_audio.system_prompt(_patched(request, usage="legacy", edits=edits), catalog)
+
+
+@pytest.mark.parametrize("override", [
+    {"stage": "speech"}, {"channel": "expression"}, {"source": "bad"},
+    {"usage": "bad"}, {"usage": None}, {"extra": True}, {"edits": {}},
+    {"edits": {"_ctrl_a": {"0": "control"}}}, {"edits": {"_unknown": {"1": "x"}}},
+    {"edits": {"_g_a": {"4": "x"}}}, {"edits": {"_g_a": {"2": "x | y"}}},
+    {"edits": {"_g_a": {"1": "x\ny"}}}, {"edits": {"_g_a": {"0": ""}}},
+    {"edits": {"_g_a": {"1": "x" * 4097}}},
+])
+def test_bad_patch_fails_without_changing_shared_rows(override):
+    req = _request("body", "user_request", ["user_audio"])
+    catalog = _catalog(["_g_a"])
+    before = r14_audio.system_prompt(req, catalog)
+    with pytest.raises(ValueError):
+        r14_audio.system_prompt(_patched(req, **override), catalog)
+    assert r14_audio.system_prompt(req, catalog) == before
+
+
+def test_explicit_insertion_rejects_edits():
+    request = replace(_request("body", "user_request", []), requested_action="挥手")
+    with pytest.raises(ValueError, match="explicit insertions"):
+        r14_audio.system_prompt(_patched(request), _catalog(["_g_a"]))
