@@ -32,6 +32,30 @@ def test_cached_template_has_an_independent_matcher_for_each_request():
     backend.dispatch_regex.assert_called_once_with("1N")
 
 
+def test_dynamic_schemas_bound_native_cache_and_keep_live_matchers():
+    from xgrammar import TokenizerInfo
+
+    info = TokenizerInfo([bytes([i]) for i in range(256)] + [b"<eos>"], stop_token_ids=[256])
+    tokenizer = SimpleNamespace(init_xgrammar=lambda: (info, None))
+    compiler = RequestGrammarCompiler(tokenizer, 257, cache_size=2)
+    first = request(schema='{"type":"string","enum":["a"]}')
+    compiler.attach(first)
+    for i in range(40):
+        compiler.attach(request(schema='{"type":"string","enum":["%d"]}' % i))
+    assert len(compiler._cache) == 2
+    native = compiler._backend.grammar_compiler
+    assert native.cache_limit_bytes == 512 * 1024 * 1024
+    assert 0 < native.get_cache_size_bytes() <= native.cache_limit_bytes
+    assert first.grammar.matcher.accept_string('"a"')
+    latest = request(schema='{"type":"string","enum":["39"]}')
+    compiler.attach(latest)
+    assert not latest.grammar.matcher.accept_string('"a"')
+    regex = request(regex="[0-9]+")
+    compiler.attach(regex)
+    assert regex.grammar.matcher.accept_string("42")
+    assert native.get_cache_size_bytes() <= native.cache_limit_bytes
+
+
 def test_compilation_failure_does_not_admit_an_unconstrained_reply():
     from sglang.srt.constrained.base_grammar_backend import InvalidGrammarObject
 

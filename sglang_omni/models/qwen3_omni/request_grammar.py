@@ -39,11 +39,25 @@ class RequestGrammarCompiler:
                 if self._backend is None:
                     from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
 
+                    from xgrammar import GrammarCompiler, TokenizerInfo
+
                     eos = getattr(self._tokenizer, "eos_token_id", None)
-                    self._backend = XGrammarGrammarBackend(
-                        self._tokenizer, self._vocab_size,
-                        model_eos_token_ids=[eos] if isinstance(eos, int) else eos,
+                    stop_ids = [eos] if isinstance(eos, int) else eos
+                    backend = XGrammarGrammarBackend(
+                        self._tokenizer, self._vocab_size, model_eos_token_ids=stop_ids,
                     )
+                    # SGLang's default compiler caches every distinct schema.
+                    # Bound native storage while reusing shared grammar fragments.
+                    if hasattr(self._tokenizer, "init_xgrammar"):
+                        info, _ = self._tokenizer.init_xgrammar()
+                    else:
+                        info = TokenizerInfo.from_huggingface(
+                            self._tokenizer, vocab_size=self._vocab_size, stop_token_ids=stop_ids
+                        )
+                    backend.grammar_compiler = GrammarCompiler(
+                        info, cache_limit_bytes=512 * 1024 * 1024
+                    )
+                    self._backend = backend
                 if key[0] == "regex":
                     grammar = self._backend.dispatch_regex(key[1])
                 else:
